@@ -1,0 +1,19 @@
+# Cloudflare Workers configuration (100% Free Tier — 24/7 Always-On, Zero Server)
+# Deploy directly from GitHub via Cloudflare Dashboard -> Workers & Pages -> Connect to Git
+# Or run: npx wrangler deploy
+
+name = "telegram-boy-bot"
+main = "src/worker.ts"
+compatibility_date = "2025-01-01"
+
+# Required Environment Secrets (set in Cloudflare Dashboard -> Worker -> Settings -> Variables and Secrets):
+#   TELEGRAM_BOT_TOKEN = "<bot token from @BotFather>"
+#   SUPER_ADMIN_ID     = "<your numeric Telegram user ID>"
+#   WEBHOOK_SECRET     = "<any long random secret string>"
+#
+# Optional KV Namespace for persistent Admin Panel settings, Force-Join channels & Broadcast user list:
+# Create a KV namespace named BOT_KV in Cloudflare Dashboard and bind it under:
+#   Worker -> Settings -> Bindings -> Add -> KV namespace -> Variable name: BOT_KV
+# [[kv_namespaces]]
+# binding = "BOT_KV"
+# id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
