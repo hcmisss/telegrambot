@@ -124,13 +124,24 @@ test('Cloudflare Worker endpoints enforce health, webhook secret verification, a
   assert.equal(timingSafeEqualStr('abc', 'abd'), false);
   assert.equal(timingSafeEqualStr('abc', 'abcd'), false);
 
-  // GET /health
+  // GET /health (configured)
   const healthRes = await worker.fetch(new Request('https://bot.example.workers.dev/health'), env);
   assert.equal(healthRes.status, 200);
   const healthJson: any = await healthRes.json();
   assert.equal(healthJson.status, 'ok');
   assert.equal(healthJson.runtime, 'cloudflare-workers');
   assert.equal(healthJson.serverless, true);
+  assert.equal(healthJson.configured, true);
+  assert.equal(healthJson.hasTelegramToken, true);
+  assert.equal(healthJson.hasSuperAdminId, true);
+  assert.equal(healthJson.hasWebhookSecret, true);
+  assert.deepEqual(healthJson.missingVariables, []);
+
+  // GET /health (unconfigured)
+  const unconfRes = await worker.fetch(new Request('https://bot.example.workers.dev/health'), { TELEGRAM_BOT_TOKEN: '' });
+  const unconfJson: any = await unconfRes.json();
+  assert.equal(unconfJson.configured, false);
+  assert.deepEqual(unconfJson.missingVariables, ['TELEGRAM_BOT_TOKEN', 'SUPER_ADMIN_ID', 'WEBHOOK_SECRET']);
 
   // POST /webhook without secret -> 403
   const unauthWh = await worker.fetch(
