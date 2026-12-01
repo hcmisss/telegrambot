@@ -2,7 +2,7 @@
 # Deploy directly from GitHub via Cloudflare Dashboard -> Workers & Pages -> Connect to Git
 # Or run: npx wrangler deploy
 
-name = "telegram-boy-bot"
+name = "telegrambott"
 main = "src/worker.ts"
 compatibility_date = "2025-01-01"
 

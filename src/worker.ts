@@ -1372,6 +1372,14 @@ export default {
 
     // 1. Health check (GET / or GET /health)
     if (request.method === 'GET' && (pathname === '/' || pathname === '/health')) {
+      const hasTelegramToken = Boolean((env.TELEGRAM_BOT_TOKEN || '').trim());
+      const hasSuperAdminId = Boolean((env.SUPER_ADMIN_ID || '').trim());
+      const hasWebhookSecret = Boolean((env.WEBHOOK_SECRET || '').trim());
+      const missingVariables: string[] = [];
+      if (!hasTelegramToken) missingVariables.push('TELEGRAM_BOT_TOKEN');
+      if (!hasSuperAdminId) missingVariables.push('SUPER_ADMIN_ID');
+      if (!hasWebhookSecret) missingVariables.push('WEBHOOK_SECRET');
+
       return new Response(
         JSON.stringify({
           status: 'ok',
@@ -1379,7 +1387,11 @@ export default {
           runtime: 'cloudflare-workers',
           serverless: true,
           kvConnected: Boolean(env.BOT_KV),
-          configured: Boolean((env.TELEGRAM_BOT_TOKEN || '').trim()),
+          configured: hasTelegramToken,
+          hasTelegramToken,
+          hasSuperAdminId,
+          hasWebhookSecret,
+          missingVariables,
           timestamp: new Date().toISOString(),
         }),
         { status: 200, headers: jsonHeaders }

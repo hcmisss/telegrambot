@@ -2537,18 +2537,25 @@ export async function startTelegramBot(token?: string): Promise<{ success: boole
     state.isActive = true;
     state.lastError = null;
 
-    // Clear any stale webhook so standalone Long Polling starts immediately unless webhook mode is desired
+    // Preserve any active external Cloudflare Workers webhook so opening AI Studio never turns off the live 24/7 bot
     const whInfo = await client.getWebhookInfo().catch(() => null);
-    if (whInfo?.url && process.env.BOT_MODE !== 'webhook') {
+    const isLiveWorkersWebhook = Boolean(whInfo?.url && /\.workers\.dev\b/i.test(whInfo.url));
+    const forcePolling = process.env.FORCE_POLLING === 'true';
+
+    if (whInfo?.url && !forcePolling && (isLiveWorkersWebhook || process.env.BOT_MODE === 'webhook')) {
+      state.isWebhookMode = true;
+      state.webhookUrl = whInfo.url;
+      addLog(
+        'اتصال ربات',
+        `وب‌هوک دائمی فعال (${whInfo.url}) حفظ شد و بدون تداخل در حال اجراست.`
+      );
+      console.log(`[Telegram Bot]: Preserving live webhook (${whInfo.url}) — Polling skipped to avoid conflict.`);
+    } else if (whInfo?.url && process.env.BOT_MODE !== 'webhook') {
       await client.deleteWebhook(false).catch(() => null);
       state.isWebhookMode = false;
       state.webhookUrl = null;
       addLog('اتصال ربات', `ربات @${me.username} متصل شد (وب‌هوک قبلی پاک شد و Polling زنده فعال گردید).`);
       startPollingLoop(client);
-    } else if (whInfo?.url && process.env.BOT_MODE === 'webhook') {
-      state.isWebhookMode = true;
-      state.webhookUrl = whInfo.url;
-      addLog('اتصال ربات', `ربات @${me.username} متصل شد (حالت وب‌هوک فعال: ${whInfo.url})`);
     } else {
       state.isWebhookMode = false;
       state.webhookUrl = null;
