@@ -237,13 +237,18 @@ export async function extractSpotifyInfo(rawUrl: string): Promise<SpotifyTrackIn
       });
       if (pageRes.ok) {
         const html = await pageRes.text();
+        const titleMatch = html.match(/<meta property="og:title" content="([^"]+)"/i);
+        if (titleMatch && titleMatch[1] && title === 'قطعه اسپاتیفای') {
+          title = titleMatch[1].replace(/\s*[-|]\s*song.*$/i, '').trim();
+        }
         const descMatch = html.match(/<meta property="og:description" content="([^"]+)"/i);
         if (descMatch) {
-          const parts = descMatch[1].split('·').map((p) => p.trim());
+          // Spotify format: "Listen to <Title> on Spotify. <Artist> · Song · <Year>." or "<Artist> · Song · <Year>"
+          const cleanedDesc = descMatch[1].replace(/^Listen to\s+.+?\s+on Spotify\.\s*/i, '').trim();
+          const parts = cleanedDesc.split('·').map((p) => p.trim()).filter(Boolean);
           if (parts.length >= 2) {
-            artist = parts[0];
-            if (title === 'قطعه اسپاتیفای') title = parts[1] || title;
-            year = parts[3] || parts[2] || year;
+            if (!artist || artist === 'Spotify') artist = parts[0];
+            year = parts[2]?.replace(/[^0-9]/g, '').slice(0, 4) || year;
           }
         }
         const imgMatch = html.match(/<meta property="og:image" content="([^"]+)"/i);
@@ -278,50 +283,68 @@ export async function downloadSpotifyTrackPure(
   const timeoutMs = Math.max(10, options?.timeoutSec ?? 60) * 1000;
   const maxBytes = maxMb * 1024 * 1024;
   const fileId = crypto.randomUUID();
-  const cleanTitle = spotifyInfo.title.replace(/[^\w\s\u0600-\u06FF-]/g, ' ').replace(/\s+/g, ' ').trim();
+  const isPlaceholderTitle = !spotifyInfo.title || spotifyInfo.title.trim() === 'قطعه اسپاتیفای';
+  const cleanTitle = isPlaceholderTitle
+    ? ''
+    : spotifyInfo.title.replace(/[^\w\s\u0600-\u06FF-]/g, ' ').replace(/\s+/g, ' ').trim();
   const cleanArtist = spotifyInfo.artist.split(',')[0].replace(/[^\w\s\u0600-\u06FF-]/g, ' ').replace(/\s+/g, ' ').trim();
 
-  const searchQuery =
-    cleanArtist && cleanArtist !== 'Unknown Artist'
-      ? `${cleanArtist} - ${cleanTitle} official audio`
-      : `${cleanTitle} audio`;
+  const queries: string[] = [];
+  if (cleanTitle && cleanArtist && cleanArtist !== 'Unknown Artist') {
+    queries.push(`${cleanArtist} - ${cleanTitle} official audio`);
+    queries.push(`${cleanArtist} ${cleanTitle} topic`);
+    queries.push(`${cleanArtist} ${cleanTitle} lyrics`);
+    queries.push(`${cleanArtist} ${cleanTitle}`);
+  } else if (cleanTitle) {
+    queries.push(`${cleanTitle} official audio`);
+    queries.push(`${cleanTitle} audio`);
+  }
 
-  try {
-    const ytId = await searchYouTubePureHttp(searchQuery);
-    if (ytId) {
+  const triedVideoIds = new Set<string>();
+  for (const searchQuery of queries) {
+    try {
+      const ytId = await searchYouTubePureHttp(searchQuery);
+      if (!ytId || triedVideoIds.has(ytId)) continue;
+      triedVideoIds.add(ytId);
+
       const ytPkg = await resolveYouTubeMedia(`https://www.youtube.com/watch?v=${ytId}`);
-      const audioStream = ytPkg.streams.find((s) => s.type === 'audio');
-      if (audioStream) {
-        const fetched = await fetchMediaBytes(audioStream.url, {
-          maxBytes,
-          timeoutMs,
-          headers: audioStream.headers,
-        });
-        if (fetched.bytes.byteLength > 20_000) {
-          const safeName =
-            `${cleanArtist && cleanArtist !== 'Unknown Artist' ? cleanArtist + ' - ' : ''}${cleanTitle || 'track'}`
-              .replace(/[^a-zA-Z0-9\u0600-\u06FF _-]/g, '')
-              .trim()
-              .slice(0, 60) || fileId;
-          return {
-            id: fileId,
-            bytes: fetched.bytes,
-            directUrl: audioStream.url,
-            mimeType: audioStream.mimeType,
-            ext: audioStream.ext,
-            fileName: `${safeName}.${audioStream.ext}`,
-            fileSizeBytes: fetched.bytes.byteLength,
-            fileSizeFormatted: formatFileSize(fetched.bytes.byteLength),
-            title: spotifyInfo.title,
-            artist: spotifyInfo.artist,
-            album: spotifyInfo.album,
-            thumbnail: spotifyInfo.thumbnail,
-            isAudioPreviewOnly: false,
-          };
-        }
+      const audioStreams = ytPkg.streams.filter((s) => s.type === 'audio');
+      for (const audioStream of audioStreams) {
+        if (audioStream.sizeBytes && audioStream.sizeBytes > maxBytes) continue;
+        try {
+          const fetched = await fetchMediaBytes(audioStream.url, {
+            maxBytes,
+            timeoutMs,
+            headers: audioStream.headers,
+          });
+          const ct = (fetched.contentType || audioStream.mimeType || '').toLowerCase();
+          const ext = (audioStream.ext || 'mp3').toLowerCase();
+          if (fetched.bytes.byteLength > 50_000 && (ct.startsWith('audio/') || ext === 'mp3' || ext === 'm4a')) {
+            const safeName =
+              `${cleanArtist && cleanArtist !== 'Unknown Artist' ? cleanArtist + ' - ' : ''}${cleanTitle || 'track'}`
+                .replace(/[^a-zA-Z0-9\u0600-\u06FF _-]/g, '')
+                .trim()
+                .slice(0, 60) || fileId;
+            return {
+              id: fileId,
+              bytes: fetched.bytes,
+              directUrl: audioStream.url,
+              mimeType: ct.startsWith('audio/') ? ct : 'audio/mpeg',
+              ext: ext === 'm4a' ? 'm4a' : 'mp3',
+              fileName: `${safeName}.${ext === 'm4a' ? 'm4a' : 'mp3'}`,
+              fileSizeBytes: fetched.bytes.byteLength,
+              fileSizeFormatted: formatFileSize(fetched.bytes.byteLength),
+              title: spotifyInfo.title,
+              artist: spotifyInfo.artist,
+              album: spotifyInfo.album,
+              thumbnail: spotifyInfo.thumbnail,
+              isAudioPreviewOnly: false,
+            };
+          }
+        } catch {}
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   if (spotifyInfo.previewUrl) {
     const safePreview = validatePublicHttpUrl(spotifyInfo.previewUrl);

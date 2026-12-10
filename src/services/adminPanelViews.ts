@@ -36,6 +36,10 @@ import {
   hasYoutubeCookies,
   listActiveDownloads,
 } from './mediaDownloader.ts';
+import {
+  isPythonBackendConfigured,
+  resolvePythonBackendConfig,
+} from './pythonBackendBridge.ts';
 
 export function escHtml(str: unknown): string {
   if (str === null || str === undefined) return '';
@@ -60,6 +64,8 @@ export function renderMainMenuView(actor: AdminRecord): { text: string; keyboard
   const cfg = loadBotConfig();
   const metrics = getServerMetrics();
   const userStats = getUsersStatsSummary();
+  const ubuntuConnected = isPythonBackendConfigured();
+  const ubuntuCfg = resolvePythonBackendConfig();
 
   const botStateLabel = !cfg.general.botEnabled
     ? '🔴 خاموش (توسط مدیر)'
@@ -75,6 +81,7 @@ export function renderMainMenuView(actor: AdminRecord): { text: string; keyboard
 👤 <b>مدیر:</b> <code>${actor.userId}</code>
 🛡 <b>نقش شما:</b> ${ROLE_LABELS_FA[actor.role]}
 🤖 <b>وضعیت ربات:</b> ${botStateLabel}
+🐧 <b>سرور اوبونتو (Python):</b> ${ubuntuConnected ? `🟢 متصل (<code>${escHtml(ubuntuCfg.backendUrl)}</code>)` : '⚪ متصل نشده (روی دکمه زیر بزنید)'}
 📥 <b>سرویس دانلود:</b> ${metrics.downloaderEnabled ? '🟢 فعال' : '🔴 متوقف'} (${metrics.activeDownloadsCount} فعال)
 🎧 <b>سرویس Spotify:</b> ${cfg.spotify.enabled ? '🟢 فعال' : '🔴 غیرفعال'}
 👥 <b>کاربران:</b> ${userStats.totalUsers.toLocaleString('fa-IR')} نفر (فعال ۲۴ساعت: ${userStats.active24h.toLocaleString('fa-IR')})
@@ -85,6 +92,15 @@ export function renderMainMenuView(actor: AdminRecord): { text: string; keyboard
   const can = (p: AdminPermission) => actor.role === 'owner' || actor.permissions.includes(p);
 
   const keyboard: any[][] = [];
+  if (can('server')) {
+    keyboard.push([
+      {
+        text: ubuntuConnected ? '🐧 سرور اوبونتو: متصل 🟢 (مدیریت)' : '🐧 اتصال سرور اوبونتو جدید (Ubuntu)',
+        callback_data: 'adm:srv:ubuntu',
+      },
+    ]);
+  }
+
   const row1: any[] = [];
   if (can('general')) row1.push({ text: '⚙️ تنظیمات عمومی', callback_data: 'adm:sec:general' });
   if (can('download')) row1.push({ text: '🎵 مدیریت دانلود', callback_data: 'adm:sec:download' });
@@ -680,11 +696,14 @@ export function renderServerStatusView(
   mOverride?: ServerMetricsSnapshot
 ): { text: string; keyboard: any[][] } {
   const m = mOverride || getServerMetrics();
+  const ubuntuConnected = isPythonBackendConfigured();
+  const ubuntuCfg = resolvePythonBackendConfig();
 
   const text =
 `🖥 <b>وضعیت سرور و کنترل سرویس‌ها</b>
 ━━━━━━━━━━━━━━━━━━━━
 • <b>Telegram Bot:</b> ${m.botActive ? '🟢 آنلاین' : '🔴 آفلاین'} (${m.botMode})
+• <b>Ubuntu Python Server:</b> ${ubuntuConnected ? `🟢 متصل (<code>${escHtml(ubuntuCfg.backendUrl)}</code>)` : '⚪ متصل نشده'}
 • <b>Backend Internal API:</b> ${m.backendApiActive ? '🟢 فعال (Localhost)' : '⚪ غیرفعال'}
 • <b>Downloader Service:</b> ${m.downloaderEnabled ? '🟢 فعال' : '🔴 متوقف'} (${m.activeDownloadsCount}/${m.maxConcurrentDownloads} فعال، ${m.queuedDownloadsCount} در صف)
 • <b>Spotify Service:</b> ${m.spotifyEnabled ? '🟢 فعال' : '🔴 غیرفعال'}
@@ -701,6 +720,12 @@ export function renderServerStatusView(
 ${m.lastBotError ? `• <b>آخرین خطای ربات:</b> <code>${escHtml(m.lastBotError.slice(0, 100))}</code>\n` : ''}${connectivityNote ? `\n🌐 <b>بررسی سلامت و اینترنت:</b>\n${connectivityNote}` : ''}`;
 
   const keyboard: any[][] = [
+    [
+      {
+        text: ubuntuConnected ? '🐧 مدیریت سرور اوبونتو (متصل 🟢)' : '🐧 اتصال سرور اوبونتو (Ubuntu)',
+        callback_data: 'adm:srv:ubuntu',
+      },
+    ],
     [
       { text: '🔄 Restart کنترل‌شده Bot', callback_data: 'adm:srv:restart_bot_ask' },
       {

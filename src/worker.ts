@@ -10,7 +10,6 @@
 import {
   extractUrl,
   identifyPlatform,
-  formatFileSize,
   normalizeChannelIdentifier,
   isTelegramChatMemberStatusJoined,
   isChannelAdminConfigError,
@@ -20,6 +19,7 @@ import {
   resolveYouTubeMedia,
   resolveInstagramMedia,
   selectStreamForQuality,
+  selectBestPlayableStreams,
   fetchMediaBytes,
   type DirectMediaStream,
 } from './services/serverlessMedia.ts';
@@ -31,6 +31,14 @@ import {
   downloadSpotifyTrackPure,
   type SpotifyCollectionTrack,
 } from './services/spotifyCore.ts';
+import {
+  isPythonBackendConfigured,
+  downloadViaPythonBackend,
+  checkPythonBackendHealth,
+  parsePythonBackendPairingInput,
+  resolvePythonBackendConfig,
+  type PythonBackendConfig,
+} from './services/pythonBackendBridge.ts';
 
 export interface KVNamespaceLike {
   get(key: string): Promise<string | null>;
@@ -49,6 +57,8 @@ export interface WorkerEnv {
   WEBHOOK_SECRET?: string;
   MAIN_CHANNEL_URL?: string;
   SUPPORT_USERNAME?: string;
+  PYTHON_BACKEND_URL?: string;
+  PYTHON_BACKEND_SECRET?: string;
   BOT_KV?: KVNamespaceLike;
 }
 
@@ -68,6 +78,8 @@ interface WorkerBotConfig {
   adminIds: number[];
   mainChannelUrl: string;
   supportUsername: string;
+  pythonBackendUrl?: string;
+  pythonBackendSecret?: string;
 }
 
 interface WorkerStats {
@@ -86,7 +98,7 @@ interface PendingAction {
 }
 
 interface AdminWizardStep {
-  action: 'add_channel' | 'add_admin' | 'broadcast';
+  action: 'add_channel' | 'add_admin' | 'broadcast' | 'set_ubuntu';
   createdAt: number;
 }
 
@@ -199,6 +211,8 @@ async function loadConfig(env: WorkerEnv): Promise<WorkerBotConfig> {
     adminIds: mergedAdmins,
     mainChannelUrl: saved?.mainChannelUrl ?? (env.MAIN_CHANNEL_URL || '').trim(),
     supportUsername: saved?.supportUsername ?? (env.SUPPORT_USERNAME || 'admin').replace(/^@/, '').trim(),
+    pythonBackendUrl: saved?.pythonBackendUrl ?? '',
+    pythonBackendSecret: saved?.pythonBackendSecret ?? '',
   };
 }
 
@@ -483,8 +497,22 @@ async function sendForceJoinPrompt(api: WorkerTelegramApi, chatId: number, missi
   );
 }
 
+function resolveWorkerPythonConfig(env: WorkerEnv, cfg: WorkerBotConfig): Partial<PythonBackendConfig> {
+  return {
+    backendUrl: cfg.pythonBackendUrl || env.PYTHON_BACKEND_URL || '',
+    backendSecret: cfg.pythonBackendSecret || env.PYTHON_BACKEND_SECRET || '',
+  };
+}
+
 function buildAdminKeyboard(env: WorkerEnv, cfg: WorkerBotConfig, userId: number) {
+  const ubuntuConnected = isPythonBackendConfigured(resolveWorkerPythonConfig(env, cfg));
   const rows: any[][] = [
+    [
+      {
+        text: ubuntuConnected ? '🐧 سرور اوبونتو: متصل 🟢' : '🐧 اتصال سرور اوبونتو (Ubuntu)',
+        callback_data: 'wa:ubuntu',
+      },
+    ],
     [
       { text: cfg.botEnabled ? '🟢 ربات: روشن' : '🔴 ربات: خاموش', callback_data: 'wa:toggle:bot' },
       { text: cfg.maintenanceMode ? '🛠 نگهداری: فعال' : '✅ نگهداری: خاموش', callback_data: 'wa:toggle:maint' },
@@ -679,68 +707,78 @@ async function processMediaUrl(
     return;
   }
 
-  // 2. YouTube — Immediate playable preview MP4 file delivery + Audio button!
+  const savedCfg = await loadConfig(env);
+  const pyCfg = resolveWorkerPythonConfig(env, savedCfg);
+  const hasPyBackend = isPythonBackendConfigured(pyCfg);
+
+  // 2. YouTube — Immediate highest-quality MP4 delivery (Ubuntu yt-dlp/ffmpeg first when connected, else pure-HTTP)
   if (platform.platform === 'youtube') {
     const statusMsg = await api.sendMessage(
       chatId,
-      '🎬 <b>در حال دریافت ویدیوی قابل پخش یوتیوب...</b>\n⏳ لطفاً چند لحظه صبر کنید...'
+      '🎬 <b>در حال دریافت ویدیو با بالاترین کیفیت از یوتیوب...</b>\n⏳ لطفاً چند لحظه صبر کنید...'
     );
     try {
-      const pkg = await resolveYouTubeMedia(rawUrl);
-      const reqId = crypto.randomUUID().slice(0, 10);
-      await kvPutJson(
-        env,
-        `pending:${reqId}`,
-        {
-          url: pkg.url,
-          platform: 'youtube',
-          title: pkg.title,
-          uploader: pkg.uploader,
-          createdAt: Date.now(),
-        } satisfies PendingAction,
-        3600
-      );
+      if (hasPyBackend) {
+        try {
+          const pyRes = await downloadViaPythonBackend(rawUrl, {
+            quality: 'best',
+            maxBytes: MAX_UPLOAD_BYTES,
+            timeoutMs: 90_000,
+            config: pyCfg,
+          });
+          const caption =
+            `🎬 <b>${escapeHtml(pyRes.title)}</b>\n` +
+            `👤 ${escapeHtml(pyRes.uploader)} | 📦 ${escapeHtml(pyRes.fileSizeFormatted)}`;
+          await api.sendChatAction(chatId, pyRes.mimeType.startsWith('audio/') ? 'upload_audio' : 'upload_video');
+          if (pyRes.mimeType.startsWith('audio/')) {
+            await api.sendAudioBytes(chatId, pyRes.bytes, pyRes.fileName, pyRes.mimeType, caption, {
+              title: pyRes.title,
+              performer: pyRes.uploader,
+            });
+          } else {
+            await api.sendVideoBytes(chatId, pyRes.bytes, pyRes.fileName, caption);
+          }
+          await api.deleteMessage(chatId, statusMsg.message_id);
+          await trackUserActivity(env, userId, true);
+          return;
+        } catch {}
+      }
 
-      const videoStream = selectStreamForQuality(pkg, 'best_360') || pkg.streams.find((s) => s.type === 'video');
-      const audioStream = pkg.streams.find((s) => s.type === 'audio');
-      const extraButtons: any[][] = [];
-      if (audioStream) {
-        const audioSize = audioStream.sizeBytes ? ` (${formatFileSize(audioStream.sizeBytes)})` : '';
-        extraButtons.push([{ text: `🎧 دانلود فقط صدای ویدیو${audioSize}`, callback_data: `wdl:${reqId}:best_audio` }]);
+      const pkg = await resolveYouTubeMedia(rawUrl);
+      const candidates = selectBestPlayableStreams(pkg, MAX_UPLOAD_BYTES);
+      if (candidates.length === 0) {
+        throw new Error('استریم قابل پخش برای این ویدیو یوتیوب یافت نشد.');
       }
-      const hdStream = pkg.streams.find((s) => s.type === 'video' && s.qualityId === 'best_720' && s.url !== videoStream?.url);
-      if (hdStream) {
-        const hdSize = hdStream.sizeBytes ? ` (${formatFileSize(hdStream.sizeBytes)})` : '';
-        extraButtons.push([{ text: `🎥 کیفیت بالاتر 720p${hdSize}`, callback_data: `wdl:${reqId}:best_720` }]);
-      }
-      const replyMarkup = extraButtons.length > 0 ? { inline_keyboard: extraButtons } : undefined;
 
       const caption =
         `🎬 <b>${escapeHtml(pkg.title)}</b>\n` +
         `👤 ${escapeHtml(pkg.uploader)} | ⏱ ${escapeHtml(pkg.durationFormatted)}`;
 
-      if (videoStream && (!videoStream.sizeBytes || videoStream.sizeBytes <= MAX_UPLOAD_BYTES)) {
-        await api.sendChatAction(chatId, 'upload_video');
-        await deliverStreamToTelegram(
-          api,
-          chatId,
-          videoStream,
-          caption,
-          { title: pkg.title, uploader: pkg.uploader },
-          replyMarkup
-        );
-        await api.deleteMessage(chatId, statusMsg.message_id);
-        await trackUserActivity(env, userId, true);
-        return;
+      let delivered = false;
+      let lastErr: any = null;
+      for (const candidate of candidates) {
+        try {
+          await api.sendChatAction(chatId, candidate.type === 'audio' ? 'upload_audio' : 'upload_video');
+          await deliverStreamToTelegram(
+            api,
+            chatId,
+            candidate,
+            caption,
+            { title: pkg.title, uploader: pkg.uploader }
+          );
+          delivered = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
       }
 
-      // Video exceeds Telegram 50MB limit -> show audio option & direct info
-      await api.editMessageText(
-        chatId,
-        statusMsg.message_id,
-        `🎬 <b>${escapeHtml(pkg.title)}</b>\n👤 ${escapeHtml(pkg.uploader)} | ⏱ ${escapeHtml(pkg.durationFormatted)}\n\n⚠️ حجم فایل ویدیو بیشتر از سقف ۵۰ مگابایت تلگرام است؛ می‌توانید فایل صوتی کامل آن را دانلود کنید:`,
-        replyMarkup ? { reply_markup: replyMarkup } : undefined
-      );
+      if (!delivered) {
+        throw lastErr || new Error('ارسال فایل یوتیوب به تلگرام ناموفق بود.');
+      }
+
+      await api.deleteMessage(chatId, statusMsg.message_id);
+      await trackUserActivity(env, userId, true);
     } catch (err: any) {
       await api.editMessageText(
         chatId,
@@ -771,7 +809,6 @@ async function processMediaUrl(
             caption
           );
         } catch {
-          // Fallback: send items individually via bytes
           for (let i = 0; i < Math.min(pkg.streams.length, 5); i++) {
             await deliverStreamToTelegram(
               api,
@@ -785,32 +822,12 @@ async function processMediaUrl(
       } else {
         const first = pkg.streams[0];
         await api.sendChatAction(chatId, first.type === 'video' ? 'upload_video' : 'upload_photo');
-        let replyMarkup: Record<string, unknown> | undefined;
-        if (first.type === 'video') {
-          const reqId = crypto.randomUUID().slice(0, 10);
-          await kvPutJson(
-            env,
-            `pending:${reqId}`,
-            {
-              url: pkg.url,
-              platform: 'instagram',
-              title: pkg.title,
-              uploader: pkg.uploader,
-              createdAt: Date.now(),
-            } satisfies PendingAction,
-            3600
-          );
-          replyMarkup = {
-            inline_keyboard: [[{ text: '🎵 دریافت صدای این ریلز', callback_data: `wdl:${reqId}:best_audio` }]],
-          };
-        }
         await deliverStreamToTelegram(
           api,
           chatId,
           first,
           caption,
-          { title: pkg.title, uploader: pkg.uploader },
-          replyMarkup
+          { title: pkg.title, uploader: pkg.uploader }
         );
       }
 
@@ -832,44 +849,69 @@ async function processMediaUrl(
     `⏳ <b>در حال دریافت رسانه از ${escapeHtml(platform.platformNameFa)}...</b>`
   );
   try {
+    if (hasPyBackend) {
+      try {
+        const isAudioPlatform = platform.platform === 'soundcloud';
+        const pyRes = await downloadViaPythonBackend(rawUrl, {
+          quality: isAudioPlatform ? 'best_audio' : 'best',
+          maxBytes: MAX_UPLOAD_BYTES,
+          timeoutMs: 90_000,
+          config: pyCfg,
+        });
+        const caption =
+          `${isAudioPlatform ? '🎧' : '✨'} <b>${escapeHtml(pyRes.title.slice(0, 220))}</b>\n` +
+          `🌐 ${escapeHtml(platform.platformNameFa)} | 👤 ${escapeHtml(pyRes.uploader)} | 📦 ${escapeHtml(pyRes.fileSizeFormatted)}`;
+        if (pyRes.mimeType.startsWith('audio/')) {
+          await api.sendChatAction(chatId, 'upload_audio');
+          await api.sendAudioBytes(chatId, pyRes.bytes, pyRes.fileName, pyRes.mimeType, caption, {
+            title: pyRes.title,
+            performer: pyRes.uploader,
+          });
+        } else if (pyRes.mimeType.startsWith('image/')) {
+          await api.sendChatAction(chatId, 'upload_photo');
+          await api.sendPhotoBytes(chatId, pyRes.bytes, pyRes.fileName, caption);
+        } else {
+          await api.sendChatAction(chatId, 'upload_video');
+          await api.sendVideoBytes(chatId, pyRes.bytes, pyRes.fileName, caption);
+        }
+        await api.deleteMessage(chatId, statusMsg.message_id);
+        await trackUserActivity(env, userId, true);
+        return;
+      } catch {}
+    }
+
     const pkg = await resolveServerlessMedia(rawUrl);
     const caption =
       `✨ <b>${escapeHtml(pkg.title.slice(0, 220))}</b>\n` +
       `🌐 ${escapeHtml(pkg.platformNameFa)} | 👤 ${escapeHtml(pkg.uploader)}`;
 
-    const primary = pkg.streams.find((s) => s.type === 'video') || pkg.streams[0];
-    let replyMarkup: Record<string, unknown> | undefined;
-    if (primary.type === 'video' && pkg.streams.some((s) => s.type === 'audio')) {
-      const reqId = crypto.randomUUID().slice(0, 10);
-      await kvPutJson(
-        env,
-        `pending:${reqId}`,
-        {
-          url: pkg.url,
-          platform: pkg.platform,
-          title: pkg.title,
-          uploader: pkg.uploader,
-          createdAt: Date.now(),
-        } satisfies PendingAction,
-        3600
-      );
-      replyMarkup = {
-        inline_keyboard: [[{ text: '🎧 دریافت فایل صوتی (MP3)', callback_data: `wdl:${reqId}:best_audio` }]],
-      };
+    const candidates = selectBestPlayableStreams(pkg, MAX_UPLOAD_BYTES);
+    let delivered = false;
+    let lastErr: any = null;
+    for (const primary of candidates) {
+      try {
+        await api.sendChatAction(
+          chatId,
+          primary.type === 'audio' ? 'upload_audio' : primary.type === 'photo' ? 'upload_photo' : 'upload_video'
+        );
+        await deliverStreamToTelegram(
+          api,
+          chatId,
+          primary,
+          caption,
+          { title: pkg.title, uploader: pkg.uploader }
+        );
+        delivered = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
     }
 
-    await api.sendChatAction(
-      chatId,
-      primary.type === 'audio' ? 'upload_audio' : primary.type === 'photo' ? 'upload_photo' : 'upload_video'
-    );
-    await deliverStreamToTelegram(
-      api,
-      chatId,
-      primary,
-      caption,
-      { title: pkg.title, uploader: pkg.uploader },
-      replyMarkup
-    );
+    if (!delivered) {
+      throw lastErr || new Error('ارسال فایل به تلگرام ناموفق بود.');
+    }
+
     await api.deleteMessage(chatId, statusMsg.message_id);
     await trackUserActivity(env, userId, true);
   } catch (err: any) {
@@ -913,6 +955,66 @@ async function handleAdminCallback(
     await saveConfig(env, cfg);
     await api.answerCallbackQuery(cb.id, '✅ تنظیمات ذخیره شد.');
     await sendAdminHome(api, env, chatId, userId, msgId);
+    return;
+  }
+
+  if (data === 'wa:ubuntu' || data === 'wa:ubuntu:set' || data === 'wa:ubuntu:test' || data === 'wa:ubuntu:clear') {
+    if (data === 'wa:ubuntu:clear') {
+      cfg.pythonBackendUrl = '';
+      cfg.pythonBackendSecret = '';
+      await saveConfig(env, cfg);
+      await api.answerCallbackQuery(cb.id, '🗑 اتصال سرور اوبونتو قطع شد.', true);
+    } else if (data === 'wa:ubuntu:set') {
+      await kvPutJson(env, `admin_step:${userId}`, { action: 'set_ubuntu', createdAt: Date.now() } satisfies AdminWizardStep, 600);
+      await api.answerCallbackQuery(cb.id);
+      await api.editMessageText(
+        chatId,
+        msgId,
+        `🐧 <b>اتصال سرور جدید اوبونتو (Ubuntu)</b>\n` +
+          `━━━━━━━━━━━━━━━━━━━━\n` +
+          `۱️⃣ در ترمینال SSH سرور اوبونتو دستور زیر را اجرا کنید:\n` +
+          `<code>bash scripts/ubuntu-setup.sh &amp;&amp; bash scripts/ubuntu-start.sh</code>\n\n` +
+          `۲️⃣ کد اتصال چاپ‌شده در ترمینال (به فرمت <code>http://IP:8000|SECRET</code>) را کپی کرده و همینجا ارسال کنید:\n` +
+          `🛡 <i>(پیام حاوی کلید امنیتی بلافاصله پس از ثبت حذف می‌شود)</i>`,
+        { reply_markup: { inline_keyboard: [[{ text: '❌ انصراف', callback_data: 'wa:ubuntu' }]] } }
+      );
+      return;
+    } else {
+      await api.answerCallbackQuery(cb.id, data === 'wa:ubuntu:test' ? '🩺 در حال تست سرور اوبونتو...' : undefined);
+    }
+
+    await kvDelete(env, `admin_step:${userId}`);
+    const pyCfg = resolvePythonBackendConfig(resolveWorkerPythonConfig(env, cfg));
+    const configured = isPythonBackendConfigured(pyCfg);
+    const health = configured ? await checkPythonBackendHealth(pyCfg) : { ok: false };
+
+    const statusText = !configured
+      ? '⚪ متصل نشده'
+      : health.ok
+      ? `🟢 متصل و آنلاین (yt-dlp: <code>${escapeHtml(health.version || 'OK')}</code> | ffmpeg: ${health.ffmpegAvailable ? '✅' : '⚠️'})`
+      : '🔴 پیکربندی شده اما در دسترس نیست';
+
+    const rows: any[][] = [
+      [{ text: '🔗 ثبت کد اتصال سرور (URL|SECRET)', callback_data: 'wa:ubuntu:set' }],
+    ];
+    if (configured) {
+      rows.push([
+        { text: '🩺 تست اتصال', callback_data: 'wa:ubuntu:test' },
+        { text: '🗑 قطع اتصال', callback_data: 'wa:ubuntu:clear' },
+      ]);
+    }
+    rows.push([{ text: '🔙 بازگشت', callback_data: 'wa:home' }]);
+
+    await api.editMessageText(
+      chatId,
+      msgId,
+      `🐧 <b>مدیریت سرور اوبونتو (Ubuntu Python Server)</b>\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `• وضعیت: <b>${statusText}</b>\n` +
+        `• آدرس سرور: <code>${escapeHtml(pyCfg.backendUrl || 'تنظیم نشده')}</code>\n` +
+        `• کلید امنیتی: <b>${pyCfg.backendSecret ? '🔐 تنظیم شده' : '⚪ تنظیم نشده'}</b>`,
+      { reply_markup: { inline_keyboard: rows } }
+    );
     return;
   }
 
@@ -1153,6 +1255,40 @@ async function handleAdminWizardInput(
     return true;
   }
 
+  if (step.action === 'set_ubuntu') {
+    if (msg.message_id) {
+      await api.deleteMessage(chatId, msg.message_id);
+    }
+    const parsed = parsePythonBackendPairingInput(text);
+    if (!parsed.valid || !parsed.backendUrl || !parsed.backendSecret) {
+      await api.sendMessage(
+        chatId,
+        `❌ ${escapeHtml(parsed.error || 'فرمت نامعتبر است.')}\nفرمت صحیح: <code>http://IP:8000|SECRET</code>`,
+        { reply_markup: { inline_keyboard: [[{ text: '❌ انصراف', callback_data: 'wa:ubuntu' }]] } }
+      );
+      return true;
+    }
+
+    cfg.pythonBackendUrl = parsed.backendUrl;
+    cfg.pythonBackendSecret = parsed.backendSecret;
+    await saveConfig(env, cfg);
+    await kvDelete(env, `admin_step:${userId}`);
+    const health = await checkPythonBackendHealth({
+      backendUrl: parsed.backendUrl,
+      backendSecret: parsed.backendSecret,
+    });
+
+    await api.sendMessage(
+      chatId,
+      `✅ <b>سرور اوبونتو با موفقیت متصل شد!</b>\n` +
+        `🌐 آدرس: <code>${escapeHtml(parsed.backendUrl)}</code>\n` +
+        `🩺 وضعیت: <b>${health.ok ? '🟢 آنلاین و آماده دانلود' : '🟡 ذخیره شد (پورت ۸۰۰۰ پاسخ نداد)'}</b>\n` +
+        `🛡 <i>پیام حاوی کلید امنیتی از چت حذف شد.</i>`
+    );
+    await sendAdminHome(api, env, chatId, userId);
+    return true;
+  }
+
   return false;
 }
 
@@ -1387,6 +1523,10 @@ export default {
           runtime: 'cloudflare-workers',
           serverless: true,
           kvConnected: Boolean(env.BOT_KV),
+          pythonBackendConfigured: isPythonBackendConfigured({
+            backendUrl: env.PYTHON_BACKEND_URL,
+            backendSecret: env.PYTHON_BACKEND_SECRET,
+          }),
           configured: hasTelegramToken,
           hasTelegramToken,
           hasSuperAdminId,

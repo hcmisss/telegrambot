@@ -11,6 +11,10 @@ compatibility_date = "2025-01-01"
 #   SUPER_ADMIN_ID     = "<your numeric Telegram user ID>"
 #   WEBHOOK_SECRET     = "<any long random secret string>"
 #
+# Optional Ubuntu Python Downloader Backend (yt-dlp + ffmpeg):
+#   PYTHON_BACKEND_URL    = "https://<your-ubuntu-preview-url>"
+#   PYTHON_BACKEND_SECRET = "<same secret set on your Ubuntu server>"
+#
 # Optional KV Namespace for persistent Admin Panel settings, Force-Join channels & Broadcast user list:
 # Create a KV namespace named BOT_KV in Cloudflare Dashboard and bind it under:
 #   Worker -> Settings -> Bindings -> Add -> KV namespace -> Variable name: BOT_KV

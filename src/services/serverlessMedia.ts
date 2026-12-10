@@ -9,7 +9,6 @@ import {
   formatDuration,
   formatFileSize,
   extractInstagramShortcode,
-  parseInstagramEmbedHtml,
   getStandardQualityOptions,
   type VideoFormatOption,
 } from './mediaParser.ts';
@@ -694,8 +693,8 @@ export function parseNotubeDownloadLink(html: string): string | null {
 
 async function convertViaNotube(
   ytUrl: string,
-  format: 'mp4' | 'mp3',
-  maxMp4Bytes = 49 * 1024 * 1024
+  format: 'mp4hd' | 'mp4' | 'mp3',
+  maxMp4Bytes = 48 * 1024 * 1024
 ): Promise<{
   downloadUrl: string;
   sizeBytes?: number;
@@ -732,7 +731,7 @@ async function convertViaNotube(
       }
     }
 
-    if (format === 'mp4' && sizeBytes && sizeBytes > maxMp4Bytes) {
+    if ((format === 'mp4hd' || format === 'mp4') && sizeBytes && sizeBytes > maxMp4Bytes) {
       return { downloadUrl: '', sizeBytes, title: decodedTitle, skippedOversized: true };
     }
 
@@ -769,19 +768,44 @@ async function convertViaNotube(
 async function resolveYouTubeViaNotube(cleanUrl: string, videoId: string): Promise<ResolvedMediaPackage | null> {
   const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
 
-  // Fetch accurate title, channel & thumbnail from official YouTube oEmbed + convert MP4 & MP3 in parallel
-  const [oembed, mp4Res, mp3Res] = await Promise.all([
+  // Fetch accurate title, channel & thumbnail from official YouTube oEmbed + highest quality HD MP4, standard MP4, and MP3
+  const [oembed, mp4HdRes, mp4Res, mp3Res] = await Promise.all([
     fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`, {
       signal: AbortSignal.timeout(8_000),
     })
       .then((r) => (r.ok ? r.json() : null))
       .catch(() => null) as Promise<{ title?: string; author_name?: string; thumbnail_url?: string } | null>,
+    convertViaNotube(watchUrl, 'mp4hd'),
     convertViaNotube(watchUrl, 'mp4'),
     convertViaNotube(watchUrl, 'mp3'),
   ]);
 
   const streams: DirectMediaStream[] = [];
   const availableFormats: VideoFormatOption[] = [];
+
+  if (mp4HdRes?.downloadUrl) {
+    const sizeLabel = mp4HdRes.sizeBytes ? ` (${formatFileSize(mp4HdRes.sizeBytes)})` : '';
+    streams.push({
+      url: mp4HdRes.downloadUrl,
+      type: 'video',
+      ext: 'mp4',
+      mimeType: 'video/mp4',
+      qualityId: 'best_720',
+      labelFa: `🎥 کیفیت HD MP4${sizeLabel}`,
+      sizeBytes: mp4HdRes.sizeBytes,
+      headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://notube.net/' },
+      requiresProxyUpload: true,
+    });
+    availableFormats.push({
+      id: 'best_720',
+      label: `HD MP4 Video${sizeLabel}`,
+      labelFa: `🎥 کیفیت HD MP4${sizeLabel}`,
+      resolution: '720p',
+      ext: 'mp4',
+      approxSize: mp4HdRes.sizeBytes ? formatFileSize(mp4HdRes.sizeBytes) : undefined,
+      qualityRank: 1,
+    });
+  }
 
   if (mp4Res?.downloadUrl) {
     const sizeLabel = mp4Res.sizeBytes ? ` (${formatFileSize(mp4Res.sizeBytes)})` : '';
@@ -803,7 +827,7 @@ async function resolveYouTubeViaNotube(cleanUrl: string, videoId: string): Promi
       resolution: '360p',
       ext: 'mp4',
       approxSize: mp4Res.sizeBytes ? formatFileSize(mp4Res.sizeBytes) : undefined,
-      qualityRank: 1,
+      qualityRank: 2,
     });
   }
 
@@ -828,20 +852,11 @@ async function resolveYouTubeViaNotube(cleanUrl: string, videoId: string): Promi
       isAudioOnly: true,
       qualityRank: 5,
     });
-    availableFormats.push({
-      id: 'find_song',
-      label: '🎵 تشخیص موزیک',
-      labelFa: '🎵 تشخیص موزیک',
-      resolution: 'Music Recognition',
-      ext: 'mp3',
-      isAudioOnly: true,
-      qualityRank: 6,
-    });
   }
 
   if (streams.length === 0) return null;
 
-  const title = oembed?.title || mp4Res?.title || mp3Res?.title || 'ویدیو یوتیوب';
+  const title = oembed?.title || mp4HdRes?.title || mp4Res?.title || mp3Res?.title || 'ویدیو یوتیوب';
   const uploader = oembed?.author_name || 'YouTube';
   const thumbnail = oembed?.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
@@ -951,6 +966,7 @@ export async function resolveInstagramMedia(rawUrl: string): Promise<ResolvedMed
   const mirrors = [
     { origin: 'https://www.eeinstagram.com', url: `https://www.eeinstagram.com/${pathPrefix}/${shortcode}/` },
     { origin: 'https://www.kkinstagram.com', url: `https://www.kkinstagram.com/${pathPrefix}/${shortcode}/` },
+    { origin: 'https://www.ddinstagram.com', url: `https://www.ddinstagram.com/${pathPrefix}/${shortcode}/` },
     { origin: 'https://www.instagramez.com', url: `https://www.instagramez.com/${pathPrefix}/${shortcode}/` },
   ];
 
@@ -1089,6 +1105,71 @@ export async function resolveInstagramMedia(rawUrl: string): Promise<ResolvedMed
     } catch {}
   }
 
+  function decodeHtmlAndJsonUrl(raw: string): string {
+    return raw
+      .replace(/\\u0026/gi, '&')
+      .replace(/\\\//g, '/')
+      .replace(/&amp;/g, '&')
+      .trim();
+  }
+
+  // Tier 4: Public Instagram CDN JSON API fallback
+  try {
+    const apiUrl = `https://snapinsta.app/action.php?url=${encodeURIComponent(cleanUrl)}&lang=en`;
+    const res = await fetch(apiUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': BROWSER_USER_AGENT,
+        'Referer': 'https://snapinsta.app/',
+      },
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (res.ok) {
+      const text = await res.text();
+      const matchUrls = text.match(/href=["'](https:\/\/[^"']+\.(mp4|jpg|jpeg)[^"']*)["']/gi);
+      if (matchUrls && matchUrls.length > 0) {
+        const streams: DirectMediaStream[] = [];
+        const seenU = new Set<string>();
+        for (const m of matchUrls) {
+          const uMatch = m.match(/href=["']([^"']+)["']/i);
+          if (uMatch?.[1]) {
+            const rawU = decodeHtmlAndJsonUrl(uMatch[1]);
+            if (!seenU.has(rawU) && !rawU.includes('snapinsta') && !rawU.includes('ads')) {
+              seenU.add(rawU);
+              const isVid = /\.mp4(\?|$)/i.test(rawU);
+              streams.push({
+                url: rawU,
+                type: isVid ? 'video' : 'photo',
+                ext: isVid ? 'mp4' : 'jpg',
+                mimeType: isVid ? 'video/mp4' : 'image/jpeg',
+                qualityId: 'best_720',
+                labelFa: isVid ? '🎬 دانلود ویدیو اینستاگرام' : '🖼 دانلود تصویر اینستاگرام',
+                headers: { 'User-Agent': BROWSER_USER_AGENT },
+              });
+            }
+          }
+        }
+        if (streams.length > 0) {
+          return {
+            url: cleanUrl,
+            platform: 'instagram',
+            platformNameFa: 'اینستاگرام',
+            platformNameEn: 'Instagram',
+            title: 'Instagram Media',
+            caption: '',
+            uploader: 'اینستاگرام',
+            thumbnail: '',
+            duration: 0,
+            durationFormatted: 'نامشخص',
+            streams,
+            availableFormats: getStandardQualityOptions('instagram'),
+          };
+        }
+      }
+    }
+  } catch {}
+
   // Tier 3: Direct Instagram public embed page fallback
   try {
     const embedUrl = `https://www.instagram.com/p/${shortcode}/embed/captioned/`;
@@ -1098,25 +1179,39 @@ export async function resolveInstagramMedia(rawUrl: string): Promise<ResolvedMed
     });
     if (res.ok) {
       const html = await res.text();
-      const parsed = parseInstagramEmbedHtml(html);
-      if (parsed.mediaUrls.length > 0) {
-        const streams: DirectMediaStream[] = parsed.mediaUrls.map((m, idx) => ({
+      const mediaUrls: Array<{ url: string; type: 'video' | 'photo' }> = [];
+      const seen = new Set<string>();
+      const pushEmbed = (rawU: string | undefined, type: 'video' | 'photo') => {
+        if (!rawU) return;
+        const dec = decodeHtmlAndJsonUrl(rawU);
+        if (!/^https?:\/\//i.test(dec)) return;
+        if (dec.includes('static.cdninstagram.com') || dec.includes('/rsrc.php/')) return;
+        if (seen.has(dec)) return;
+        seen.add(dec);
+        mediaUrls.push({ url: dec, type });
+      };
+      for (const m of html.matchAll(/"video_url"\s*:\s*"((?:\\.|[^"\\])+)"/g)) pushEmbed(m[1], 'video');
+      if (mediaUrls.length === 0) {
+        for (const m of html.matchAll(/"display_url"\s*:\s*"((?:\\.|[^"\\])+)"/g)) pushEmbed(m[1], 'photo');
+      }
+      if (mediaUrls.length > 0) {
+        const streams: DirectMediaStream[] = mediaUrls.map((m, idx) => ({
           url: m.url,
           type: m.type,
           ext: m.type === 'video' ? 'mp4' : 'jpg',
           mimeType: m.type === 'video' ? 'video/mp4' : 'image/jpeg',
           qualityId: idx === 0 ? 'best_720' : `slide_${idx + 1}`,
           labelFa: m.type === 'video' ? '🎬 دانلود ویدیو اینستاگرام' : '🖼 دانلود تصویر اینستاگرام',
-          headers: { 'User-Agent': BROWSER_USER_AGENT, 'Referer': 'https://www.instagram.com/' },
+          headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://www.instagram.com/' },
         }));
         return {
           url: cleanUrl,
           platform: 'instagram',
           platformNameFa: 'اینستاگرام',
           platformNameEn: 'Instagram',
-          title: parsed.caption ? parsed.caption.slice(0, 80) : 'Instagram Post',
-          caption: parsed.caption,
-          uploader: parsed.uploader || 'اینستاگرام',
+          title: 'Instagram Post',
+          caption: '',
+          uploader: 'اینستاگرام',
           thumbnail: '',
           duration: 0,
           durationFormatted: 'نامشخص',
@@ -1522,12 +1617,8 @@ export async function resolveSoundCloudMedia(rawUrl: string): Promise<ResolvedMe
       if (typeof track?.duration === 'number') duration = Math.round(track.duration / 1000);
 
       const transcodings: any[] = Array.isArray(track?.media?.transcodings) ? track.media.transcodings : [];
-      // Rank transcodings: progressive MP3 > HLS audio/mp4 (160k fMP4) > HLS audio/mpeg
-      const ordered = [
-        ...transcodings.filter((t) => t?.format?.protocol === 'progressive' && String(t?.format?.mime_type || '').includes('mpeg')),
-        ...transcodings.filter((t) => t?.format?.protocol === 'hls' && String(t?.format?.mime_type || '').includes('audio/mp4')),
-        ...transcodings.filter((t) => t?.format?.protocol === 'hls' && String(t?.format?.mime_type || '').includes('mpeg')),
-      ];
+      const isSnippedTrack = track?.policy === 'SNIP' || track?.monetization_model === 'SUB_HIGH_TIER';
+      const ordered = rankSoundCloudTranscodings(transcodings, !isSnippedTrack);
 
       const authSuffix = track?.track_authorization
         ? `&track_authorization=${encodeURIComponent(String(track.track_authorization))}`
@@ -1550,7 +1641,7 @@ export async function resolveSoundCloudMedia(rawUrl: string): Promise<ResolvedMe
               ext: isMp4 ? 'm4a' : 'mp3',
               mimeType: isMp4 ? 'audio/mp4' : 'audio/mpeg',
               qualityId: 'best_audio',
-              labelFa: '🎵 دانلود فایل صوتی اورجینال ساندکلود',
+              labelFa: '🎵 دانلود فایل صوتی بالاترین کیفیت ساندکلود',
               headers: { 'User-Agent': BROWSER_USER_AGENT },
               requiresProxyUpload: true,
             });
@@ -1782,6 +1873,38 @@ export async function resolveServerlessMedia(rawUrl: string): Promise<ResolvedMe
 }
 
 /**
+ * Rank SoundCloud API v2 transcodings from highest effective audio quality downward.
+ * Excludes Go+ 30-second snipped streams when excludeSnipped=true so full-track fallback can run.
+ */
+export function rankSoundCloudTranscodings(transcodings: any[], excludeSnipped = true): any[] {
+  const usable = (Array.isArray(transcodings) ? transcodings : []).filter((t) => {
+    if (!t?.url) return false;
+    if (excludeSnipped && t.snipped === true) return false;
+    const mime = String(t?.format?.mime_type || '').toLowerCase();
+    const protocol = String(t?.format?.protocol || '').toLowerCase();
+    if (protocol !== 'progressive' && protocol !== 'hls') return false;
+    return mime.includes('audio/mp4') || mime.includes('mpeg');
+  });
+
+  const score = (t: any): number => {
+    const preset = String(t?.preset || '').toLowerCase();
+    const quality = String(t?.quality || '').toLowerCase();
+    const mime = String(t?.format?.mime_type || '').toLowerCase();
+    const protocol = String(t?.format?.protocol || '').toLowerCase();
+
+    if (quality === 'hq' || /320k|256k/.test(preset)) return 100 + (mime.includes('audio/mp4') ? 5 : 0);
+    if (mime.includes('audio/mp4') && /160k/.test(preset)) return 90;
+    if (mime.includes('audio/mp4') && !/96k|64k/.test(preset) && quality !== 'lq') return 85;
+    if (protocol === 'progressive' && mime.includes('mpeg')) return 80;
+    if (protocol === 'hls' && mime.includes('mpeg')) return 70;
+    if (mime.includes('audio/mp4')) return 60;
+    return 50;
+  };
+
+  return [...usable].sort((a, b) => score(b) - score(a));
+}
+
+/**
  * Pick the best matching stream from a resolved media package for a requested qualityId
  */
 export function selectStreamForQuality(pkg: ResolvedMediaPackage, qualityId: string): DirectMediaStream | null {
@@ -1802,4 +1925,30 @@ export function selectStreamForQuality(pkg: ResolvedMediaPackage, qualityId: str
   }
 
   return pkg.streams[0] || null;
+}
+
+/**
+ * Return candidate playable streams ordered from highest quality downward, filtering out streams
+ * whose known sizeBytes exceed maxBytes (Telegram Bot API 48MB safe cap).
+ */
+export function selectBestPlayableStreams(
+  pkg: ResolvedMediaPackage,
+  maxBytes = 48 * 1024 * 1024
+): DirectMediaStream[] {
+  const qualityScore = (s: DirectMediaStream): number => {
+    if (s.type === 'video') {
+      if (s.qualityId === 'best_1080') return 100;
+      if (s.qualityId === 'best_720') return 90;
+      if (s.qualityId === 'best_480') return 80;
+      if (s.qualityId === 'best_360') return 70;
+      return 85;
+    }
+    if (s.type === 'photo') return 60;
+    if (s.type === 'audio') return 40;
+    return 10;
+  };
+
+  const ordered = [...pkg.streams].sort((a, b) => qualityScore(b) - qualityScore(a));
+  const fitting = ordered.filter((s) => !s.sizeBytes || s.sizeBytes <= maxBytes);
+  return fitting.length > 0 ? fitting : ordered;
 }

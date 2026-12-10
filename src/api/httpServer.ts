@@ -92,6 +92,18 @@ export function createInternalApiApp(): express.Express {
     });
   });
 
+  // Zero-GitHub One-Click Ubuntu Server Installer script
+  app.get('/ubuntu-install.sh', (_req, res) => {
+    try {
+      const scriptPath = path.resolve(process.cwd(), 'scripts/ubuntu-oneclick.sh');
+      const content = fs.readFileSync(scriptPath, 'utf8');
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.send(content);
+    } catch {
+      res.status(404).send('#!/usr/bin/env bash\necho "Installer script not found"\nexit 1\n');
+    }
+  });
+
   // Telegram Webhook endpoint (verifies Telegram secret_token)
   app.post('/api/telegram/webhook', async (req, res) => {
     const secretHeader = req.header('x-telegram-bot-api-secret-token');

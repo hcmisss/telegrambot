@@ -32,7 +32,15 @@ import {
   recordAuditLog,
   restoreDatabaseBackup,
   countUnauthorizedAttempts,
+  setSettingValue,
 } from './database.ts';
+import {
+  resolvePythonBackendConfig,
+  isPythonBackendConfigured,
+  checkPythonBackendHealth,
+  setRuntimePythonBackendConfig,
+  parsePythonBackendPairingInput,
+} from './pythonBackendBridge.ts';
 import {
   executeControlledAction,
   notifyOwnerAlert,
@@ -1092,6 +1100,94 @@ export async function handleAdminCallbackQuery(
   // ====================
   // 7. SERVER CONTROL & MONITORING
   // ====================
+  if (
+    data === 'adm:srv:ubuntu' ||
+    data === 'adm:srv:ubuntu_set' ||
+    data === 'adm:srv:ubuntu_test' ||
+    data === 'adm:srv:ubuntu_clear'
+  ) {
+    if (!hasAdminPermission(userId, 'server')) {
+      await client.answerCallbackQuery(query.id, { text: '⛔ عدم دسترسی به مدیریت سرور', show_alert: true });
+      return true;
+    }
+
+    if (data === 'adm:srv:ubuntu_clear') {
+      setRuntimePythonBackendConfig(null);
+      setSettingValue('python_backend_config', null, userId);
+      recordAuditLog({
+        actorId: userId,
+        actorRole: actor.role,
+        action: 'clear_ubuntu_server',
+        section: 'server',
+        result: 'success',
+      });
+      await client.answerCallbackQuery(query.id, { text: '🗑 اتصال سرور اوبونتو قطع شد.', show_alert: true });
+    } else if (data === 'adm:srv:ubuntu_set') {
+      adminSteps.set(chatId, {
+        step: 'awaiting_ubuntu_pairing',
+        actorId: userId,
+        createdAt: Date.now(),
+      });
+      await client.answerCallbackQuery(query.id);
+      const promptText =
+        `🐧 <b>اتصال سرور جدید اوبونتو (بدون نیاز به رمز گیت‌هاب)</b>\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `۱️⃣ اسکریپت نصب خودکار (بدون نیاز به گیت‌هاب) را در ترمینال SSH سرور اوبونتو اجرا کنید.\n\n` +
+        `۲️⃣ در پایان اجرا، یک <b>کد اتصال</b> به شکل زیر در ترمینال چاپ می‌شود:\n` +
+        `<code>http://IP_SERVER:8000|SECRET_KEY</code>\n\n` +
+        `👇 <b>همین الان آن کد اتصال را کپی کرده و در یک پیام اینجا بفرستید:</b>\n` +
+        `🛡 <i>(پیام شما بلافاصله پس از دریافت برای امنیت کلید از چت حذف می‌شود)</i>`;
+      await editOrSend(client, chatId, messageId, promptText, [
+        [{ text: '❌ انصراف و بازگشت', callback_data: 'adm:srv:ubuntu' }],
+      ]);
+      return true;
+    } else {
+      await client.answerCallbackQuery(
+        query.id,
+        data === 'adm:srv:ubuntu_test' ? { text: '🩺 در حال تست ارتباط با سرور اوبونتو...' } : undefined
+      );
+    }
+
+    adminSteps.delete(chatId);
+    const cfg = resolvePythonBackendConfig();
+    const configured = isPythonBackendConfigured();
+    const health = configured ? await checkPythonBackendHealth() : { ok: false };
+
+    const statusLine = !configured
+      ? '⚪ <b>متصل نشده</b> (در حال استفاده از موتور داخلی Serverless)'
+      : health.ok
+      ? `🟢 <b>متصل و آنلاین</b> (yt-dlp: <code>${escHtml(health.version || 'OK')}</code> | ffmpeg: ${health.ffmpegAvailable ? '✅ فعال' : '⚠️ غیرفعال'})`
+      : '🔴 <b>پیکربندی شده اما در دسترس نیست</b> (پورت 8000 یا اجرای ubuntu-start.sh را بررسی کنید)';
+
+    const text =
+      `🐧 <b>مدیریت و اتصال سرور اوبونتو (Ubuntu Python Server)</b>\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `• <b>وضعیت اتصال:</b> ${statusLine}\n` +
+      `• <b>آدرس سرور:</b> <code>${escHtml(cfg.backendUrl || 'تنظیم نشده')}</code>\n` +
+      `• <b>کلید امنیتی (Secret):</b> ${cfg.backendSecret ? '🔐 تنظیم شده (محفوظ)' : '⚪ تنظیم نشده'}\n\n` +
+      `💡 <b>راهنمای اتصال سریع سرور اوبونتو:</b>\n` +
+      `در ترمینال SSH سرور اوبونتو خود دستور زیر را اجرا کنید تا پیش‌نیازها (پایتون، yt-dlp، ffmpeg) نصب و سرویس ۲۴ ساعته روشن شود:\n` +
+      `<code>bash scripts/ubuntu-setup.sh &amp;&amp; bash scripts/ubuntu-start.sh</code>\n\n` +
+      `سپس دکمه <b>«🔗 ثبت کد اتصال سرور»</b> را بزنید و کد چاپ‌شده در ترمینال (<code>http://IP:8000|SECRET</code>) را ارسال کنید.`;
+
+    const keyboard: any[][] = [
+      [{ text: '🔗 ثبت کد اتصال سرور (URL|SECRET)', callback_data: 'adm:srv:ubuntu_set' }],
+    ];
+    if (configured) {
+      keyboard.push([
+        { text: '🩺 تست مجدد سلامت سرور', callback_data: 'adm:srv:ubuntu_test' },
+        { text: '🗑 قطع اتصال سرور', callback_data: 'adm:srv:ubuntu_clear' },
+      ]);
+    }
+    keyboard.push([
+      { text: '🖥 وضعیت سرور', callback_data: 'adm:sec:server' },
+      { text: '↩️ منوی اصلی', callback_data: 'adm:menu' },
+    ]);
+
+    await editOrSend(client, chatId, messageId, text, keyboard);
+    return true;
+  }
+
   if (data === 'adm:srv:ping') {
     await client.answerCallbackQuery(query.id, { text: 'در حال تست اتصال و APIها...' });
     const report = await buildPingConnectivityReport();
@@ -1973,6 +2069,70 @@ export async function handleAdminMessageStep(
       'adm:sec:general'
     );
     await client.sendMessage(chatId, c.text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: c.keyboard } });
+    return true;
+  }
+
+  // 13. Ubuntu Python Server Pairing (auto-delete admin message containing secret!)
+  if (current.step === 'awaiting_ubuntu_pairing') {
+    if (!hasAdminPermission(userId, 'server')) {
+      adminSteps.delete(chatId);
+      return true;
+    }
+    // Immediately delete the message from chat history so the secret key is never exposed
+    await client.deleteMessage(chatId, msg.message_id).catch(() => {});
+
+    const parsed = parsePythonBackendPairingInput(text);
+    if (!parsed.valid || !parsed.backendUrl || !parsed.backendSecret) {
+      await client.sendMessage(
+        chatId,
+        `❌ ${escHtml(parsed.error || 'فرمت نامعتبر است.')}\n\nلطفاً کد اتصال را دقیقاً به فرمت زیر ارسال کنید یا روی انصراف بزنید:\n<code>http://IP_SERVER:8000|SECRET_KEY</code>`,
+        {
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [[{ text: '❌ انصراف', callback_data: 'adm:srv:ubuntu' }]] },
+        }
+      );
+      return true;
+    }
+
+    adminSteps.delete(chatId);
+    const newCfg = {
+      backendUrl: parsed.backendUrl,
+      backendSecret: parsed.backendSecret,
+    };
+    setRuntimePythonBackendConfig(newCfg);
+    setSettingValue('python_backend_config', newCfg, userId);
+
+    const health = await checkPythonBackendHealth(newCfg);
+    recordAuditLog({
+      actorId: userId,
+      actorRole: actor.role,
+      action: 'pair_ubuntu_server',
+      section: 'server',
+      newValue: `${parsed.backendUrl} (health=${health.ok ? 'ok' : 'unreachable'})`,
+      result: 'success',
+    });
+
+    const healthMsg = health.ok
+      ? `🟢 <b>اتصال برقرار و تأیید شد!</b>\n• نسخه yt-dlp: <code>${escHtml(health.version || 'فعال')}</code>\n• وضعیت FFmpeg: ${health.ffmpegAvailable ? '✅ فعال' : '⚠️ غیرفعال'}`
+      : `🟡 <b>اطلاعات سرور ذخیره شد</b> اما در حال حاضر پورت سرور پاسخ نداد.\nمطمئن شوید در سرور اوبونتو دستور <code>bash scripts/ubuntu-start.sh</code> در حال اجراست و پورت در فایروال باز است.`;
+
+    await client.sendMessage(
+      chatId,
+      `✅ <b>سرور اوبونتو با موفقیت در ربات ثبت شد!</b>\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `🌐 آدرس سرور: <code>${escHtml(parsed.backendUrl)}</code>\n` +
+        `${healthMsg}\n\n` +
+        `🛡 <i>پیام حاوی کلید امنیتی جهت حفاظت از تاریخچه چت حذف شد.</i>`,
+      {
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '🐧 مشاهده وضعیت سرور اوبونتو', callback_data: 'adm:srv:ubuntu' }],
+            [{ text: '↩️ بازگشت به پنل مدیریت', callback_data: 'adm:menu' }],
+          ],
+        },
+      }
+    );
     return true;
   }
 

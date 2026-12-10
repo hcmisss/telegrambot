@@ -1559,202 +1559,155 @@ ${escapeHtml(truncatedCaption || igResult.title || 'رسانه اینستاگر�
       return;
     }
 
-  // 3. YOUTUBE / SOUNDCLOUD / TIKTOK / OTHER FLOW (Quality selector)
-  let statusMsg: any = null;
-  let timerDone = false;
-  const cached = getCachedMediaInfo(extractedUrl);
+    // 3. ALL OTHER PLATFORMS (YouTube, SoundCloud, TikTok, Twitter/X, Reddit, Pinterest, Facebook, Direct Links)
+    // Immediate highest-quality file delivery with zero preview cards and zero quality-selection menus!
+    const quota = checkUserDailyQuota(userId);
+    if (!quota.allowed) {
+      await client.sendMessage(
+        chatId,
+        `⚠️ <b>سهمیه دانلود روزانه شما به پایان رسیده است.</b>\n(${quota.usedToday} از ${quota.limit} دانلود مجاز امروز)`,
+        { parse_mode: 'HTML' }
+      );
+      return;
+    }
 
-  const statusTimer = setTimeout(async () => {
-    if (!timerDone) {
+    const isAudioPlatform = platformInfo.platform === 'soundcloud';
+    const progressMsg = await client.sendMessage(
+      chatId,
+      formatDownloadLoadingText({
+        percent: 5,
+        stage: 'downloading',
+        isSongFinder: isAudioPlatform,
+      }),
+      { parse_mode: 'HTML' }
+    );
+
+    let lastEditTime = Date.now();
+    let lastPercent = 5;
+
+    const onDirectProgress = async (prog: DownloadProgress) => {
+      const now = Date.now();
+      const currentP = Math.floor(prog.percent);
+      if (now - lastEditTime < 1400 && currentP !== 100) return;
+      if (currentP === lastPercent && currentP !== 100) return;
+      lastEditTime = now;
+      lastPercent = currentP;
+
       try {
-        statusMsg = await client.sendMessage(
+        await client.editMessageText(
           chatId,
-          `🔍 <b>در حال آنالیز و دریافت لینک از ${escapeHtml(platformInfo.platformNameFa)}...</b> لطفاً کمی صبر کنید.`,
+          progressMsg.message_id,
+          formatDownloadLoadingText({
+            percent: prog.percent,
+            downloadedFormatted: prog.downloadedFormatted,
+            totalFormatted: prog.totalFormatted,
+            speedFormatted: prog.speedFormatted,
+            etaFormatted: prog.etaFormatted,
+            stage: prog.stage,
+            isSongFinder: isAudioPlatform,
+          }),
           { parse_mode: 'HTML' }
         );
       } catch {}
-    }
-  }, 500);
+    };
 
-  try {
-    const info = cached || await extractMediaInfo(extractedUrl);
-    timerDone = true;
-    clearTimeout(statusTimer);
+    try {
+      const info = getCachedMediaInfo(extractedUrl) || (await extractMediaInfo(extractedUrl));
+      const targetQuality = isAudioPlatform ? 'best_audio' : 'best';
+      const dlResult = await downloadMedia(extractedUrl, targetQuality, onDirectProgress, userId);
 
-    const shortHash = crypto.createHash('md5').update(extractedUrl).digest('hex').slice(0, 10);
-    const reqKey = `${chatId}_${shortHash}`;
-
-    pendingRequests.set(reqKey, {
-      url: extractedUrl,
-      title: info.title,
-      uploader: info.uploader,
-      duration: info.durationFormatted,
-      platform: platformInfo.platform,
-      createdAt: Date.now(),
-    });
-    savePendingRequests();
-
-    const botUsername = state.botInfo?.username || 'Bot';
-
-    // Instant playable preview MP4 delivery for YouTube links (<= 48MB)
-    if (platformInfo.platform === 'youtube') {
-      const quota = checkUserDailyQuota(userId);
-      if (quota.allowed) {
-        try {
-          if (statusMsg) {
-            await client.editMessageText(
-              chatId,
-              statusMsg.message_id,
-              `🎬 <b>در حال دریافت ویدیوی قابل پخش یوتیوب...</b>\n📌 ${escapeHtml(info.title.slice(0, 90))}`,
-              { parse_mode: 'HTML' }
-            ).catch(() => {});
-          }
-          const ytDl = await downloadMedia(extractedUrl, 'best_360', undefined, userId);
-          const ytAudioOpt = info.availableFormats.find((f) => f.id === 'best_audio');
-          const ytKb: any[][] = [];
-          if (ytAudioOpt) {
-            ytKb.push([{ text: ytAudioOpt.labelFa || '🎧 دانلود فقط صدای ویدیو', callback_data: `dl:${reqKey}:best_audio` }]);
-          }
-          const ytHdOpt = info.availableFormats.find((f) => f.id === 'best_720');
-          if (ytHdOpt && ytDl.fileSizeBytes > 0) {
-            ytKb.push([{ text: ytHdOpt.labelFa || '🎥 کیفیت 720p HD', callback_data: `dl:${reqKey}:best_720` }]);
-          }
-          ytKb.push(...getMessageActionButtons());
-
-          const isAudioFallback = ytDl.mimeType.startsWith('audio/') || ytDl.ext === 'mp3' || ytDl.ext === 'm4a';
-          const ytCaption =
-            `${isAudioFallback ? '🎧' : '🎬'} <b>${escapeHtml(info.title.slice(0, 140))}</b>\n\n` +
-            `👤 <b>کانال:</b> ${escapeHtml(info.uploader)}\n` +
-            `⏱ <b>مدت زمان:</b> ${escapeHtml(info.durationFormatted)} | 📦 <b>حجم:</b> ${ytDl.fileSizeFormatted}\n` +
-            (isAudioFallback ? `ℹ️ <i>حجم نسخه ویدیویی بیش از سقف ۵۰ مگابایت تلگرام بود؛ فایل صوتی کامل ارسال شد.</i>\n` : '') +
-            `🔗 @${botUsername}`;
-
-          if (isAudioFallback) {
-            await client.sendChatAction(chatId, 'upload_audio').catch(() => {});
-            await client.sendAudioFile(
-              chatId,
-              ytDl,
-              ytCaption,
-              info.title,
-              info.uploader,
-              { inline_keyboard: getMessageActionButtons() }
-            );
-          } else {
-            await client.sendChatAction(chatId, 'upload_video').catch(() => {});
-            await client.sendVideoFile(chatId, ytDl, ytCaption, { reply_markup: { inline_keyboard: ytKb } });
-          }
-          if (statusMsg) {
-            await client.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
-          }
-          state.totalDownloads++;
-          incrementUserDownloadCount(userId);
-          recordUserRequestLog({
-            userId,
-            platform: 'youtube',
-            url: extractedUrl,
-            action: 'auto_youtube_video',
-            qualityId: 'best_360',
-            status: 'success',
-          });
-          addLog('دانلود خودکار یوتیوب', `${info.title} (${ytDl.fileSizeFormatted})`, 'success', userId, userName, 'youtube');
-          return;
-        } catch (ytAutoErr: any) {
-          console.warn('[YouTube Auto-Delivery] Falling back to quality menu:', ytAutoErr?.message || ytAutoErr);
-        }
-      }
-    }
-
-    let caption = '';
-    const keyboard: any[] = [];
-
-    if (platformInfo.platform === 'soundcloud') {
-      caption =
-`🎵 <b>${escapeHtml(info.title.slice(0, 100))}</b>
-
-👤 <b>هنرمند:</b> ${escapeHtml(info.artist || info.uploader)}
-${info.album ? `💿 <b>آلبوم:</b> ${escapeHtml(info.album)}\n` : ''}${info.genre ? `🎚 <b>سبک موزیک:</b> ${escapeHtml(info.genre)}\n` : ''}⏱ <b>مدت زمان:</b> ${escapeHtml(info.durationFormatted)}
-🌐 <b>سرویس:</b> ساندکلود (SoundCloud)
-
-👇 <b>کیفیت مورد نظر جهت دانلود را انتخاب کنید:</b>`;
-
-      keyboard.push(
-        [{ text: '🎵 دانلود کیفیت عالی (320kbps MP3)', callback_data: `dl:${reqKey}:best_audio` }],
-        [{ text: '🎧 دانلود کیفیت سبک (128kbps)', callback_data: `dl:${reqKey}:standard_audio` }]
-      );
-    } else {
-      const viewsFormatted = info.viewCount ? new Intl.NumberFormat('fa-IR').format(info.viewCount) : null;
-      caption =
-`🎬 <b>پیش‌نمایش ویدیو ${escapeHtml(platformInfo.platformNameFa)}</b>
-━━━━━━━━━━━━━━━━━━━━
-📌 <b>عنوان:</b> ${escapeHtml(info.title.slice(0, 120))}
-
-👤 <b>صفحه / کانال:</b> ${escapeHtml(info.uploader)}
-⏱ <b>مدت زمان:</b> ${escapeHtml(info.durationFormatted)}${viewsFormatted ? `\n👁 <b>تعداد بازدید:</b> ${viewsFormatted}` : ''}
-🔗 @${botUsername}
-
-👇 <b>کیفیت‌های موجود برای این ویدیو:</b>`;
-
-      const videoFormats = info.availableFormats.filter((f) => !f.isAudioOnly);
-      for (let i = 0; i < videoFormats.length; i += 2) {
-        const row = [
-          { text: videoFormats[i].labelFa || videoFormats[i].label, callback_data: `dl:${reqKey}:${videoFormats[i].id}` }
-        ];
-        if (videoFormats[i + 1]) {
-          row.push({
-            text: videoFormats[i + 1].labelFa || videoFormats[i + 1].label,
-            callback_data: `dl:${reqKey}:${videoFormats[i + 1].id}`
-          });
-        }
-        keyboard.push(row);
-      }
-
-      const audioFormats = info.availableFormats.filter((f) => f.isAudioOnly);
-      for (const af of audioFormats) {
-        keyboard.push([
-          { text: af.labelFa || af.label, callback_data: `dl:${reqKey}:${af.id}` }
-        ]);
-      }
-    }
-
-    keyboard.push(...getMessageActionButtons());
-
-    if (statusMsg) {
-      await client.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
-    }
-
-    let sentPreview = false;
-    if (info.thumbnail && info.thumbnail.startsWith('http')) {
       try {
-        await client.sendPhoto(chatId, info.thumbnail, {
-          caption,
-          parse_mode: 'HTML',
-          reply_markup: { inline_keyboard: keyboard },
-        });
-        sentPreview = true;
-      } catch (photoErr) {
-        console.warn('[TelegramBot] sendPhoto preview failed, fallback to text message:', photoErr);
-      }
-    }
+        await client.editMessageText(
+          chatId,
+          progressMsg.message_id,
+          formatDownloadLoadingText({ percent: 100, stage: 'uploading', isSongFinder: isAudioPlatform }),
+          { parse_mode: 'HTML' }
+        );
+      } catch {}
 
-    if (!sentPreview) {
-      await client.sendMessage(chatId, caption, {
-        parse_mode: 'HTML',
-        reply_markup: { inline_keyboard: keyboard },
+      const botUsername = state.botInfo?.username || 'Bot';
+      const actionBtns = getMessageActionButtons();
+      const replyMarkup = actionBtns.length > 0 ? { inline_keyboard: actionBtns } : undefined;
+      const isAudioFile =
+        isAudioPlatform ||
+        dlResult.mimeType.startsWith('audio/') ||
+        dlResult.ext === 'mp3' ||
+        dlResult.ext === 'm4a';
+      const isPhotoFile =
+        dlResult.mimeType.startsWith('image/') ||
+        dlResult.ext === 'jpg' ||
+        dlResult.ext === 'jpeg' ||
+        dlResult.ext === 'png';
+
+      const displayTitle = dlResult.title && dlResult.title !== 'Downloaded Media' ? dlResult.title : info.title;
+      const displayUploader = info.artist || info.uploader || platformInfo.platformNameFa;
+
+      const caption =
+        `${isAudioFile ? '🎵' : isPhotoFile ? '🖼' : '🎬'} <b>${escapeHtml(displayTitle.slice(0, 140))}</b>\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `👤 <b>${isAudioFile ? 'هنرمند' : 'کانال / سازنده'}:</b> ${escapeHtml(displayUploader)}\n` +
+        (info.durationFormatted && info.durationFormatted !== 'نامشخص'
+          ? `⏱ <b>مدت زمان:</b> ${escapeHtml(info.durationFormatted)} | `
+          : '') +
+        `📦 <b>حجم:</b> ${dlResult.fileSizeFormatted}\n` +
+        `🌐 <b>منبع:</b> ${escapeHtml(platformInfo.platformNameFa)}\n` +
+        `🔗 @${botUsername}`;
+
+      if (isAudioFile) {
+        await client.sendChatAction(chatId, 'upload_audio').catch(() => {});
+        await client.sendAudioFile(
+          chatId,
+          dlResult,
+          caption,
+          displayTitle,
+          displayUploader,
+          replyMarkup
+        );
+      } else if (isPhotoFile) {
+        await client.sendChatAction(chatId, 'upload_photo').catch(() => {});
+        await client.sendPhotoFile(chatId, dlResult, caption, replyMarkup);
+      } else {
+        await client.sendChatAction(chatId, 'upload_video').catch(() => {});
+        await client.sendVideoFile(chatId, dlResult, caption, replyMarkup);
+      }
+
+      await client.deleteMessage(chatId, progressMsg.message_id).catch(() => {});
+      state.totalDownloads++;
+      incrementUserDownloadCount(userId);
+      recordUserRequestLog({
+        userId,
+        platform: platformInfo.platform,
+        url: extractedUrl,
+        action: 'direct_highest_quality',
+        qualityId: targetQuality,
+        status: 'success',
       });
+      addLog(
+        `دانلود مستقیم ${platformInfo.platformNameFa}`,
+        `${displayTitle} (${dlResult.fileSizeFormatted})`,
+        'success',
+        userId,
+        userName,
+        platformInfo.platform
+      );
+    } catch (err: any) {
+      console.error('Direct media download error:', err);
+      const errMsg = err?.message || 'خطا در دریافت فایل';
+      addLog('خطا در دانلود مستقیم', errMsg, 'error', userId, userName, platformInfo.platform);
+      recordUserRequestLog({
+        userId,
+        platform: platformInfo.platform,
+        url: extractedUrl,
+        action: 'direct_highest_quality',
+        status: 'error',
+        errorMessage: errMsg,
+      });
+      const customErr = (config.general.errorMessage || '').trim();
+      const errorText = customErr
+        ? `❌ <b>${escapeHtml(customErr)}</b>`
+        : `❌ <b>متاسفانه در دریافت مستقیم فایل از ${escapeHtml(platformInfo.platformNameFa)} خطایی رخ داد:</b>\n${escapeHtml(errMsg)}`;
+      await client.editMessageText(chatId, progressMsg.message_id, errorText, { parse_mode: 'HTML' }).catch(() => {});
     }
-    addLog('آنالیز لینک موفق', `${info.title} (${platformInfo.platformNameFa})`, 'success', userId, userName, platformInfo.platform);
-  } catch (err: any) {
-    timerDone = true;
-    clearTimeout(statusTimer);
-    console.error('Media info extraction error:', err);
-    addLog('خطا در دریافت اطلاعات', err?.message || 'خطا', 'error', userId, userName, platformInfo.platform);
-    const errorText = `❌ <b>متاسفانه در دریافت اطلاعات این لینک خطایی رخ داد.</b>\nلطفاً از عمومی بودن ویدیو و صحت لینک اطمینان حاصل فرمایید.`;
-    if (statusMsg) {
-      await client.editMessageText(chatId, statusMsg.message_id, errorText, { parse_mode: 'HTML' }).catch(() => {});
-    } else {
-      await client.sendMessage(chatId, errorText, { parse_mode: 'HTML' }).catch(() => {});
-    }
-  }
   } finally {
     inFlightMessagesCount = Math.max(0, inFlightMessagesCount - 1);
   }

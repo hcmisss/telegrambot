@@ -11,8 +11,9 @@ import {
 } from './services/mediaDownloader.ts';
 import { startTelegramBot, stopTelegramBot } from './bot/telegramBot.ts';
 import { startInternalHttpServer } from './api/httpServer.ts';
-import { getDb, closeDb } from './services/database.ts';
+import { getDb, closeDb, getSettingValue } from './services/database.ts';
 import { loadBotConfig } from './services/configManager.ts';
+import { setRuntimePythonBackendConfig, type PythonBackendConfig } from './services/pythonBackendBridge.ts';
 import { startAdminHealthMonitor, stopAdminHealthMonitor } from './services/controlService.ts';
 import {
   acquirePidLock,
@@ -128,6 +129,15 @@ async function bootstrap() {
   try {
     getDb();
     loadBotConfig();
+    if (process.env.FORCE_LOCAL_PYTHON_BACKEND !== 'true') {
+      const savedPyCfg = getSettingValue<Partial<PythonBackendConfig> | null>('python_backend_config');
+      if (savedPyCfg?.backendUrl && savedPyCfg?.backendSecret) {
+        setRuntimePythonBackendConfig(savedPyCfg);
+        console.log(`[Startup] Loaded paired Ubuntu Python Server: ${savedPyCfg.backendUrl}`);
+      }
+    } else if (process.env.PYTHON_BACKEND_URL) {
+      console.log(`[Startup] Standalone Ubuntu mode active — using local Python backend: ${process.env.PYTHON_BACKEND_URL}`);
+    }
   } catch (dbErr) {
     console.error('[Startup Warning] Database initialization error:', dbErr);
   }
@@ -148,7 +158,11 @@ async function bootstrap() {
 
   void ensureYtDlpExecutable();
   startAdminHealthMonitor();
-  await initTelegramBotWithRetry();
+  if (process.env.DISABLE_BOT_POLLING === 'true') {
+    console.log('[Startup] Bot polling disabled via DISABLE_BOT_POLLING=true (external Ubuntu server owns the bot).');
+  } else {
+    await initTelegramBotWithRetry();
+  }
 }
 
 void bootstrap();

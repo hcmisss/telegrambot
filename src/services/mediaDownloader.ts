@@ -21,12 +21,15 @@ import {
   resolveYouTubeMedia,
   searchYouTubePureHttp,
   selectStreamForQuality,
+  selectBestPlayableStreams,
   fetchMediaBytes,
   validatePublicHttpUrl,
   type ResolvedMediaPackage,
   type ServerlessDownloadProgress,
+  type DirectMediaStream,
 } from './serverlessMedia.ts';
 import { extractSpotifyInfo, downloadSpotifyTrack } from './spotifyResolver.ts';
+import { isPythonBackendConfigured, downloadViaPythonBackend } from './pythonBackendBridge.ts';
 import { validateSafeHttpUrl, AsyncSemaphore } from '../utils/resilience.ts';
 import { loadBotConfig } from './configManager.ts';
 
@@ -573,7 +576,46 @@ export async function downloadMedia(
       if (platform.platform === 'spotify') {
         onProgress?.({ percent: 20, stage: 'downloading' });
         const sp = await extractSpotifyInfo(cleanUrl);
-        onProgress?.({ percent: 50, stage: 'downloading' });
+        onProgress?.({ percent: 45, stage: 'downloading' });
+
+        if (isPythonBackendConfigured() && sp.title && sp.title !== 'قطعه اسپاتیفای') {
+          try {
+            const q = `${sp.artist && sp.artist !== 'Unknown Artist' ? `${sp.artist} - ` : ''}${sp.title} official audio`;
+            const pyAudio = await downloadViaPythonBackend('', {
+              searchQuery: q,
+              quality: 'best_audio',
+              maxBytes: maxAllowedBytes,
+              timeoutMs,
+            });
+            onProgress?.({ percent: 100, stage: 'uploading' });
+            const safeTrackBase =
+              `${sp.artist && sp.artist !== 'Unknown Artist' ? `${sp.artist} - ` : ''}${sp.title}`
+                .replace(/[^a-zA-Z0-9\u0600-\u06FF _-]/g, '')
+                .trim()
+                .slice(0, 60) || 'track';
+            return {
+              id: crypto.randomUUID(),
+              bytes: pyAudio.bytes,
+              fileName: `${safeTrackBase}.${pyAudio.ext}`,
+              fileSizeBytes: pyAudio.fileSizeBytes,
+              fileSizeFormatted: pyAudio.fileSizeFormatted,
+              mimeType: pyAudio.mimeType,
+              title: `${sp.artist} - ${sp.title}`,
+              duration: pyAudio.duration || 180,
+              ext: pyAudio.ext,
+              songInfo: {
+                title: sp.title,
+                artist: sp.artist,
+                album: sp.album,
+                confidence: 'high',
+                searchQuery: `${sp.artist} ${sp.title}`,
+              },
+            };
+          } catch (pySpErr: any) {
+            console.warn('[PythonBackend] Spotify audio fallback to pure-HTTP:', pySpErr?.message || pySpErr);
+          }
+        }
+
         const spDl = await downloadSpotifyTrack(sp);
         onProgress?.({ percent: 100, stage: 'uploading' });
         return {
@@ -598,22 +640,91 @@ export async function downloadMedia(
       }
 
       onProgress?.({ percent: 15, stage: 'downloading' });
+
+      // Prefer the high-spec Ubuntu Python (yt-dlp + ffmpeg) server when configured
+      if (isPythonBackendConfigured()) {
+        try {
+          const pyQuality =
+            qualityId === 'best_audio' || qualityId === 'standard_audio' || qualityId === 'find_song' || platform.platform === 'soundcloud'
+              ? 'best_audio'
+              : qualityId || 'best';
+          const pyRes = await downloadViaPythonBackend(cleanUrl, {
+            quality: pyQuality,
+            maxBytes: maxAllowedBytes,
+            timeoutMs,
+          });
+          onProgress?.({
+            percent: 98,
+            downloadedFormatted: pyRes.fileSizeFormatted,
+            totalFormatted: pyRes.fileSizeFormatted,
+            stage: 'uploading',
+          });
+          let songInfo: IdentifiedSong | undefined;
+          if (qualityId === 'find_song' || platform.platform === 'soundcloud') {
+            try {
+              songInfo = await identifySongFromMedia(cleanUrl);
+            } catch {}
+          }
+          return {
+            id: crypto.randomUUID(),
+            bytes: pyRes.bytes,
+            fileName: pyRes.fileName,
+            fileSizeBytes: pyRes.fileSizeBytes,
+            fileSizeFormatted: pyRes.fileSizeFormatted,
+            mimeType: pyRes.mimeType,
+            title: pyRes.title,
+            duration: pyRes.duration,
+            ext: pyRes.ext,
+            songInfo,
+          };
+        } catch (pyErr: any) {
+          console.warn('[PythonBackend] Download failed, falling back to pure-HTTP resolver:', pyErr?.message || pyErr);
+        }
+      }
+
       const pkg = getCachedResolvedPackage(cleanUrl) || (await resolveServerlessMedia(cleanUrl));
-      const stream = selectStreamForQuality(pkg, qualityId);
-      if (!stream) {
+
+      let candidates: DirectMediaStream[];
+      if (qualityId === 'best' || qualityId === 'best_1080' || qualityId === 'best_720') {
+        candidates = selectBestPlayableStreams(pkg, maxAllowedBytes);
+      } else {
+        const primary = selectStreamForQuality(pkg, qualityId);
+        const fallbacks = selectBestPlayableStreams(pkg, maxAllowedBytes).filter((s) => s.url !== primary?.url);
+        candidates = primary ? [primary, ...fallbacks] : fallbacks;
+      }
+
+      if (candidates.length === 0) {
         throw new Error('استریم قابل دانلود برای این لینک یافت نشد.');
       }
 
-      const fetched = await fetchMediaBytes(stream.url, {
-        maxBytes: maxAllowedBytes,
-        timeoutMs,
-        headers: stream.headers,
-        onProgress: (p) => {
-          const entry = activeDownloadsRegistry.get(regId);
-          if (entry) entry.percent = p.percent;
-          onProgress?.(p);
-        },
-      });
+      let chosenStream: DirectMediaStream | null = null;
+      let fetched: { bytes: Uint8Array; contentType: string; finalUrl: string } | null = null;
+      let lastErr: any = null;
+
+      for (const candidate of candidates) {
+        try {
+          fetched = await fetchMediaBytes(candidate.url, {
+            maxBytes: maxAllowedBytes,
+            timeoutMs,
+            headers: candidate.headers,
+            onProgress: (p) => {
+              const entry = activeDownloadsRegistry.get(regId);
+              if (entry) entry.percent = p.percent;
+              onProgress?.(p);
+            },
+          });
+          if (fetched.bytes.byteLength > 0) {
+            chosenStream = candidate;
+            break;
+          }
+        } catch (err: any) {
+          lastErr = err;
+        }
+      }
+
+      if (!chosenStream || !fetched) {
+        throw lastErr || new Error('استریم قابل دانلود در محدوده حجم مجاز تلگرام یافت نشد.');
+      }
 
       const fileId = crypto.randomUUID();
       const safeFileBase = (pkg.title || fileId).replace(/[^a-zA-Z0-9\u0600-\u06FF _-]/g, '').trim().slice(0, 50) || fileId;
@@ -627,15 +738,15 @@ export async function downloadMedia(
       return {
         id: fileId,
         bytes: fetched.bytes,
-        directUrl: stream.requiresProxyUpload ? undefined : fetched.finalUrl,
-        preferUrlDelivery: !stream.requiresProxyUpload && fetched.bytes.byteLength > 20 * 1024 * 1024 ? false : false,
-        fileName: `${safeFileBase}.${stream.ext}`,
+        directUrl: chosenStream.requiresProxyUpload ? undefined : fetched.finalUrl,
+        preferUrlDelivery: false,
+        fileName: `${safeFileBase}.${chosenStream.ext}`,
         fileSizeBytes: fetched.bytes.byteLength,
         fileSizeFormatted: formatFileSize(fetched.bytes.byteLength),
-        mimeType: stream.mimeType,
+        mimeType: chosenStream.mimeType,
         title: pkg.title || 'Downloaded Media',
         duration: pkg.duration || 0,
-        ext: stream.ext,
+        ext: chosenStream.ext,
         songInfo,
       };
     } finally {
@@ -675,6 +786,40 @@ export async function downloadInstagramPost(
 
     try {
       onProgress?.({ percent: 15, stage: 'downloading' });
+
+      // Prefer local/remote Ubuntu Python server (yt-dlp + ffmpeg) first when configured
+      if (isPythonBackendConfigured()) {
+        try {
+          const pyRes = await downloadViaPythonBackend(safeInputUrl, {
+            quality: 'best',
+            maxBytes: maxAllowedBytes,
+            timeoutMs,
+          });
+          if (pyRes.bytes.byteLength > 0) {
+            const isPhoto = pyRes.mimeType.startsWith('image/');
+            onProgress?.({ percent: 100, stage: 'uploading' });
+            return {
+              id: crypto.randomUUID(),
+              caption: pyRes.title !== 'Downloaded Media' ? pyRes.title : '',
+              uploader: pyRes.uploader || 'اینستاگرام',
+              title: pyRes.title || 'Instagram Post',
+              items: [
+                {
+                  bytes: pyRes.bytes,
+                  fileName: pyRes.fileName,
+                  mimeType: pyRes.mimeType,
+                  type: isPhoto ? 'photo' : 'video',
+                  sizeBytes: pyRes.fileSizeBytes,
+                  sizeFormatted: pyRes.fileSizeFormatted,
+                },
+              ],
+            };
+          }
+        } catch (pyIgErr: any) {
+          console.warn('[PythonBackend] Instagram fallback to pure-HTTP mirrors:', pyIgErr?.message || pyIgErr);
+        }
+      }
+
       const pkg = await resolveInstagramMedia(safeInputUrl);
       const fileId = crypto.randomUUID();
       const items: InstagramMediaItem[] = [];
