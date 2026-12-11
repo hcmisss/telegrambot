@@ -1,0 +1,58 @@
+services:
+  downloader:
+    build:
+      context: .
+      dockerfile: Dockerfile.python
+    restart: unless-stopped
+    environment:
+      PYTHON_BACKEND_SECRET: ${PYTHON_BACKEND_SECRET:?Set PYTHON_BACKEND_SECRET in .env}
+      PYTHON_SERVER_PORT: 8000
+      MAX_FILE_SIZE_MB: ${MAX_WEB_FILE_SIZE_MB:-200}
+      TELEGRAM_MAX_FILE_SIZE_MB: 48
+      FILE_TTL_SECONDS: 900
+    tmpfs:
+      - /tmp/python_downloads:size=1G,mode=1777
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      downloader:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3000}:3000"
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      FORCE_LOCAL_PYTHON_BACKEND: "true"
+      PYTHON_BACKEND_URL: "http://downloader:8000"
+      BOT_DB_PATH: "/app/data/bot_state.db"
+      WEB_DOWNLOAD_DIR: "/tmp/downloads"
+    volumes:
+      - bot_data:/app/data
+      - bot_backups:/app/backups
+    tmpfs:
+      - /tmp/downloads:size=1G,mode=1777
+
+  # Optional Redis service for external queue scaling (--profile queue)
+  redis:
+    image: redis:7-alpine
+    profiles: ["queue"]
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+
+volumes:
+  bot_data:
+  bot_backups:
+  redis_data:

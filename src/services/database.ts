@@ -100,6 +100,37 @@ const MIGRATIONS: SchemaMigration[] = [
       );
     `,
   },
+  {
+    version: 2,
+    name: 'universal_web_downloader_jobs',
+    sql: `
+      CREATE TABLE IF NOT EXISTS web_download_jobs (
+        id TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        title TEXT NOT NULL,
+        uploader TEXT,
+        thumbnail TEXT,
+        duration INTEGER NOT NULL DEFAULT 0,
+        quality_id TEXT NOT NULL,
+        format_type TEXT NOT NULL DEFAULT 'video',
+        engine TEXT NOT NULL DEFAULT 'auto',
+        source TEXT NOT NULL DEFAULT 'web',
+        status TEXT NOT NULL,
+        progress INTEGER NOT NULL DEFAULT 0,
+        stage TEXT,
+        file_name TEXT,
+        file_path TEXT,
+        mime_type TEXT,
+        file_size_bytes INTEGER NOT NULL DEFAULT 0,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        expires_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_web_download_jobs_created ON web_download_jobs(created_at DESC);
+    `,
+  },
 ];
 
 const SENSITIVE_VALUE_PATTERNS = [

@@ -361,19 +361,10 @@ export function getCachedMediaInfo(url: string): ExtractedMediaInfo | null {
   return null;
 }
 
-function getCachedResolvedPackage(url: string): ResolvedMediaPackage | null {
-  const clean = identifyPlatform(url).cleanUrl;
-  const item = mediaInfoCache.get(clean);
-  if (item && item.exp > Date.now() && item.pkg) {
-    return item.pkg;
-  }
-  return null;
-}
-
 export function cacheMediaInfo(
   url: string,
   data: ExtractedMediaInfo,
-  ttlMs: number = 15 * 60 * 1000,
+  ttlMs: number = 5000,
   pkg?: ResolvedMediaPackage
 ) {
   const clean = identifyPlatform(url).cleanUrl;
@@ -583,6 +574,9 @@ export async function downloadMedia(
             const q = `${sp.artist && sp.artist !== 'Unknown Artist' ? `${sp.artist} - ` : ''}${sp.title} official audio`;
             const pyAudio = await downloadViaPythonBackend('', {
               searchQuery: q,
+              expectedTitle: sp.title,
+              expectedArtist: sp.artist,
+              expectedDurationSec: sp.durationSec,
               quality: 'best_audio',
               maxBytes: maxAllowedBytes,
               timeoutMs,
@@ -601,7 +595,7 @@ export async function downloadMedia(
               fileSizeFormatted: pyAudio.fileSizeFormatted,
               mimeType: pyAudio.mimeType,
               title: `${sp.artist} - ${sp.title}`,
-              duration: pyAudio.duration || 180,
+              duration: pyAudio.duration || sp.durationSec || 180,
               ext: pyAudio.ext,
               songInfo: {
                 title: sp.title,
@@ -627,7 +621,7 @@ export async function downloadMedia(
           fileSizeFormatted: spDl.fileSizeFormatted,
           mimeType: spDl.mimeType,
           title: `${spDl.artist} - ${spDl.title}`,
-          duration: 180,
+          duration: sp.durationSec || 180,
           ext: spDl.ext,
           songInfo: {
             title: spDl.title,
@@ -682,7 +676,7 @@ export async function downloadMedia(
         }
       }
 
-      const pkg = getCachedResolvedPackage(cleanUrl) || (await resolveServerlessMedia(cleanUrl));
+      const pkg = await resolveServerlessMedia(cleanUrl);
 
       let candidates: DirectMediaStream[];
       if (qualityId === 'best' || qualityId === 'best_1080' || qualityId === 'best_720') {

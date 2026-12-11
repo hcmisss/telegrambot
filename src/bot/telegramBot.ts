@@ -13,7 +13,6 @@ import {
 } from '../services/mediaParser.ts';
 import {
   ensureYtDlpExecutable,
-  extractMediaInfo,
   getCachedMediaInfo,
   downloadMedia,
   identifySongFromMedia,
@@ -48,6 +47,7 @@ import {
   type SpotifyCollectionTrack,
 } from '../services/spotifyResolver.ts';
 import { sendAdminDashboard, handleAdminCallbackQuery, handleAdminMessageStep } from '../services/adminPanel.ts';
+import { registerTelegramDownloadForWebLink } from '../services/webDownloaderService.ts';
 import {
   SlidingWindowRateLimiter,
   calculateBackoffMs,
@@ -981,7 +981,19 @@ async function deliverSpotifyTrack(
     ).catch(() => {});
 
     await ensureYtDlpExecutable();
-    const result = await downloadSpotifyTrack(spotifyInfo);
+    let result: any;
+    try {
+      const unified = await downloadMedia(trackUrl, 'best_audio', undefined, userId);
+      result = {
+        ...unified,
+        title: unified.songInfo?.title || spotifyInfo.title,
+        artist: unified.songInfo?.artist || spotifyInfo.artist,
+        album: unified.songInfo?.album || spotifyInfo.album,
+        isAudioPreviewOnly: false,
+      };
+    } catch {
+      result = await downloadSpotifyTrack(spotifyInfo);
+    }
     state.totalDownloads++;
     incrementUserDownloadCount(userId);
     recordUserRequestLog({
@@ -1000,25 +1012,15 @@ async function deliverSpotifyTrack(
       { parse_mode: 'HTML' }
     ).catch(() => {});
 
-    const botUsername = state.botInfo?.username || 'Bot';
-    const qualityLabel = cfg.spotify.defaultQuality || '320kbps';
-    const previewNote = result.isAudioPreviewOnly ? '\n⚠️ <i>نسخه پیش‌نمایش ۳۰ ثانیه‌ای اسپاتیفای</i>' : '';
-    const audioCaption =
-`🎵 <b>${escapeHtml(spotifyInfo.title)}</b>
-👤 <b>هنرمند:</b> ${escapeHtml(spotifyInfo.artist)}
-${spotifyInfo.album ? `💿 <b>آلبوم:</b> ${escapeHtml(spotifyInfo.album)}\n` : ''}📦 <b>حجم:</b> ${result.fileSizeFormatted}
-⚡ <b>کیفیت:</b> ${escapeHtml(qualityLabel)}${previewNote}
-🔗 @${botUsername}`;
-
-    const actionButtons = { inline_keyboard: getMessageActionButtons() };
+    const previewNote = result.isAudioPreviewOnly ? '\n⚠️ <i>پیش‌نمایش ۳۰ ثانیه‌ای</i>' : '';
+    const audioCaption = `🎵 <b>${escapeHtml(spotifyInfo.title)}</b>${spotifyInfo.artist && spotifyInfo.artist !== 'Unknown Artist' ? ` — ${escapeHtml(spotifyInfo.artist)}` : ''} (${result.fileSizeFormatted})${previewNote}`;
 
     await client.sendAudioFile(
       chatId,
       result,
       audioCaption,
       spotifyInfo.title,
-      spotifyInfo.artist,
-      actionButtons.inline_keyboard.length > 0 ? actionButtons : undefined
+      spotifyInfo.artist
     );
 
     await client.deleteMessage(chatId, progressMsgId);
@@ -1357,56 +1359,22 @@ async function handleIncomingMessage(client: TelegramClient, msg: any) {
           );
         } catch {}
 
-        const botUsername = state.botInfo?.username || 'Bot';
         const cleanCaption = igResult.caption.trim();
         const truncatedCaption = cleanCaption.length > 700 ? cleanCaption.slice(0, 700) + '...' : cleanCaption;
-
-        const fullCaption =
-`📷 <b>پست اینستاگرام</b>
-━━━━━━━━━━━━━━━━━━━━
-${escapeHtml(truncatedCaption || igResult.title || 'رسانه اینستاگرام')}
-
-👤 <b>صفحه / سازنده:</b> ${escapeHtml(igResult.uploader)}
-🔗 @${botUsername}`;
-
-        const shortHash = crypto.createHash('md5').update(extractedUrl).digest('hex').slice(0, 10);
-        const reqKey = `${chatId}_${shortHash}`;
-
-        const firstVideoItem = igResult.items.find((item) => item.type === 'video');
-        pendingRequests.set(reqKey, {
-          url: extractedUrl,
-          title: igResult.title || truncatedCaption || 'Instagram Audio',
-          uploader: igResult.uploader,
-          duration: '0',
-          platform: 'instagram',
-          createdAt: Date.now(),
-          localFilePath: firstVideoItem?.filePath,
-        });
-        savePendingRequests();
-
-        const customIgKeyboard: any[] = [];
-        if (firstVideoItem) {
-          customIgKeyboard.push([
-            { text: '🎵 استخراج صدای ویدیو (MP3 320k)', callback_data: `dl_ig_audio:${reqKey}` }
-          ]);
-        }
-        customIgKeyboard.push(...getMessageActionButtons());
-        const actionButtons = customIgKeyboard.length > 0 ? { inline_keyboard: customIgKeyboard } : undefined;
+        const fullCaption = truncatedCaption
+          ? escapeHtml(truncatedCaption)
+          : (igResult.title && igResult.title !== 'Instagram Post' ? escapeHtml(igResult.title) : '');
 
         if (igResult.items.length === 1) {
           const singleItem = igResult.items[0];
           client.sendChatAction(chatId, singleItem.type === 'video' ? 'upload_video' : 'upload_photo').catch(() => {});
           if (singleItem.type === 'video') {
-            await client.sendVideoFile(chatId, singleItem, fullCaption, actionButtons);
+            await client.sendVideoFile(chatId, singleItem, fullCaption);
           } else {
-            await client.sendPhotoFile(chatId, singleItem, fullCaption, actionButtons);
+            await client.sendPhotoFile(chatId, singleItem, fullCaption);
           }
         } else if (igResult.items.length > 1) {
           await client.sendMediaGroup(chatId, igResult.items, fullCaption);
-          await client.sendMessage(chatId, '👆 <b>تمام اسلایدهای این پست با موفقیت ارسال شد.</b>', {
-            parse_mode: 'HTML',
-            reply_markup: actionButtons,
-          });
         }
 
         await client.deleteMessage(chatId, progressMsg.message_id);
@@ -1612,9 +1580,22 @@ ${escapeHtml(truncatedCaption || igResult.title || 'رسانه اینستاگر�
     };
 
     try {
-      const info = getCachedMediaInfo(extractedUrl) || (await extractMediaInfo(extractedUrl));
+      const cachedInfo = getCachedMediaInfo(extractedUrl);
       const targetQuality = isAudioPlatform ? 'best_audio' : 'best';
       const dlResult = await downloadMedia(extractedUrl, targetQuality, onDirectProgress, userId);
+      const info = cachedInfo || {
+        url: extractedUrl,
+        title: dlResult.title || platformInfo.platformNameFa,
+        thumbnail: '',
+        duration: dlResult.duration || 0,
+        durationFormatted: dlResult.duration ? `${Math.floor(dlResult.duration / 60)}:${String(dlResult.duration % 60).padStart(2, '0')}` : '',
+        uploader: dlResult.songInfo?.artist || platformInfo.platformNameFa,
+        platform: platformInfo.platform,
+        platformNameFa: platformInfo.platformNameFa,
+        platformNameEn: platformInfo.platformNameEn,
+        availableFormats: [],
+        artist: dlResult.songInfo?.artist,
+      };
 
       try {
         await client.editMessageText(
@@ -1625,9 +1606,6 @@ ${escapeHtml(truncatedCaption || igResult.title || 'رسانه اینستاگر�
         );
       } catch {}
 
-      const botUsername = state.botInfo?.username || 'Bot';
-      const actionBtns = getMessageActionButtons();
-      const replyMarkup = actionBtns.length > 0 ? { inline_keyboard: actionBtns } : undefined;
       const isAudioFile =
         isAudioPlatform ||
         dlResult.mimeType.startsWith('audio/') ||
@@ -1642,16 +1620,7 @@ ${escapeHtml(truncatedCaption || igResult.title || 'رسانه اینستاگر�
       const displayTitle = dlResult.title && dlResult.title !== 'Downloaded Media' ? dlResult.title : info.title;
       const displayUploader = info.artist || info.uploader || platformInfo.platformNameFa;
 
-      const caption =
-        `${isAudioFile ? '🎵' : isPhotoFile ? '🖼' : '🎬'} <b>${escapeHtml(displayTitle.slice(0, 140))}</b>\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `👤 <b>${isAudioFile ? 'هنرمند' : 'کانال / سازنده'}:</b> ${escapeHtml(displayUploader)}\n` +
-        (info.durationFormatted && info.durationFormatted !== 'نامشخص'
-          ? `⏱ <b>مدت زمان:</b> ${escapeHtml(info.durationFormatted)} | `
-          : '') +
-        `📦 <b>حجم:</b> ${dlResult.fileSizeFormatted}\n` +
-        `🌐 <b>منبع:</b> ${escapeHtml(platformInfo.platformNameFa)}\n` +
-        `🔗 @${botUsername}`;
+      const caption = `${isAudioFile ? '🎵' : isPhotoFile ? '🖼' : '🎬'} <b>${escapeHtml(displayTitle.slice(0, 140))}</b> (${dlResult.fileSizeFormatted})`;
 
       if (isAudioFile) {
         await client.sendChatAction(chatId, 'upload_audio').catch(() => {});
@@ -1660,15 +1629,14 @@ ${escapeHtml(truncatedCaption || igResult.title || 'رسانه اینستاگر�
           dlResult,
           caption,
           displayTitle,
-          displayUploader,
-          replyMarkup
+          displayUploader
         );
       } else if (isPhotoFile) {
         await client.sendChatAction(chatId, 'upload_photo').catch(() => {});
-        await client.sendPhotoFile(chatId, dlResult, caption, replyMarkup);
+        await client.sendPhotoFile(chatId, dlResult, caption);
       } else {
         await client.sendChatAction(chatId, 'upload_video').catch(() => {});
-        await client.sendVideoFile(chatId, dlResult, caption, replyMarkup);
+        await client.sendVideoFile(chatId, dlResult, caption);
       }
 
       await client.deleteMessage(chatId, progressMsg.message_id).catch(() => {});
@@ -1952,26 +1920,14 @@ async function handleCallbackQuery(client: TelegramClient, query: any) {
         );
       } catch {}
 
-      const botUsername = state.botInfo?.username || 'Bot';
-      const audioCaption =
-`🎵 <b>صدای استخراج شده از اینستاگرام</b>
-━━━━━━━━━━━━━━━━━━━━
-🏷 <b>عنوان:</b> ${escapeHtml(reqData.title.slice(0, 100))}
-👤 <b>صفحه / سازنده:</b> ${escapeHtml(reqData.uploader)}
-📦 <b>حجم:</b> ${audioResult.fileSizeFormatted}
-⚡ <b>کیفیت:</b> اورجینال (${audioResult.ext.toUpperCase()})
-🔗 @${botUsername}`;
-
-      const btns = getMessageActionButtons();
-      const actionButtons = btns.length > 0 ? { inline_keyboard: btns } : undefined;
+      const audioCaption = `🎵 <b>${escapeHtml(reqData.title.slice(0, 120))}</b> (${audioResult.fileSizeFormatted})`;
 
       await client.sendAudioFile(
         chatId,
         audioResult,
         audioCaption,
         reqData.title.slice(0, 60),
-        reqData.uploader.slice(0, 60),
-        actionButtons
+        reqData.uploader.slice(0, 60)
       );
 
       await client.deleteMessage(chatId, progressMsg.message_id);
@@ -2079,7 +2035,6 @@ async function handleCallbackQuery(client: TelegramClient, query: any) {
     const MAX_TELEGRAM_BOT_SIZE = Math.min(49, Math.max(5, cfg.download.maxFileSizeMb || 49)) * 1024 * 1024;
     const btns = getMessageActionButtons();
     const actionButtons = btns.length > 0 ? { inline_keyboard: btns } : undefined;
-    const botUsername = state.botInfo?.username || 'Bot';
 
     try {
       const result = await downloadMedia(reqData.url, qualityId, onDownloadProgress, userId);
@@ -2104,20 +2059,24 @@ async function handleCallbackQuery(client: TelegramClient, query: any) {
       } catch {}
 
       const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-      const downloadUrl = appUrl.startsWith('http') ? `${appUrl}/api/media/file/${result.id}` : '';
+      let downloadUrl = '';
+      if (result.fileSizeBytes > MAX_TELEGRAM_BOT_SIZE && appUrl.startsWith('http')) {
+        try {
+          const registered = registerTelegramDownloadForWebLink(result, {
+            url: reqData.url,
+            platform: reqData.platform,
+            qualityId,
+          });
+          downloadUrl = `${appUrl}${registered.downloadPath}`;
+        } catch {
+          downloadUrl = `${appUrl}/api/media/file/${result.id}`;
+        }
+      }
 
       if (isSongFinder) {
         const song: IdentifiedSong = result.songInfo || await identifySongFromMedia(reqData.url);
         const searchEncoded = encodeURIComponent(song.searchQuery || `${song.artist} ${song.title}`);
-
-        const songCaption =
-`🎵 <b>موزیک با موفقیت تشخیص داده شد!</b>
-━━━━━━━━━━━━━━━━━━━━
-🏷 <b>عنوان قطعه:</b> ${escapeHtml(song.title)}
-👤 <b>خواننده / سازنده:</b> ${escapeHtml(song.artist)}
-${song.album ? `💿 <b>آلبوم:</b> ${escapeHtml(song.album)}\n` : ''}📦 <b>حجم:</b> ${result.fileSizeFormatted}
-⚡ <b>کیفیت:</b> 320kbps اورجینال
-🔗 @${botUsername}`;
+        const songCaption = `🎵 <b>${escapeHtml(song.title)}</b> — ${escapeHtml(song.artist)} (${result.fileSizeFormatted})`;
 
         const songMarkup = {
           inline_keyboard: [
@@ -2125,7 +2084,6 @@ ${song.album ? `💿 <b>آلبوم:</b> ${escapeHtml(song.album)}\n` : ''}📦 <
               { text: '🔍 جستجو در اسپاتیفای', url: `https://open.spotify.com/search/${searchEncoded}` },
               { text: '▶️ یوتیوب موزیک', url: `https://music.youtube.com/search?q=${searchEncoded}` },
             ],
-            ...btns,
           ],
         };
 
@@ -2135,8 +2093,7 @@ ${song.album ? `💿 <b>آلبوم:</b> ${escapeHtml(song.album)}\n` : ''}📦 <
             result,
             songCaption,
             song.title,
-            song.artist,
-            songMarkup
+            song.artist
           );
           await client.deleteMessage(chatId, progressMsg.message_id);
           addLog('تشخیص موزیک موفق', `${song.artist} - ${song.title}`, 'success', userId, userName);
@@ -2154,37 +2111,22 @@ ${song.album ? `💿 <b>آلبوم:</b> ${escapeHtml(song.album)}\n` : ''}📦 <
 
       if (result.fileSizeBytes <= MAX_TELEGRAM_BOT_SIZE) {
         if (qualityId === 'best_audio' || qualityId === 'standard_audio') {
-          const audioCaption =
-`🎵 <b>${escapeHtml(reqData.title.slice(0, 100))}</b>
-━━━━━━━━━━━━━━━━━━━━
-📦 <b>حجم:</b> ${result.fileSizeFormatted}
-👤 <b>هنرمند / سازنده:</b> ${escapeHtml(reqData.uploader)}
-⚡ <b>کیفیت:</b> اورجینال (${result.ext.toUpperCase()})
-🔗 @${botUsername}`;
+          const audioCaption = `🎵 <b>${escapeHtml(reqData.title.slice(0, 120))}</b> (${result.fileSizeFormatted})`;
 
           await client.sendAudioFile(
             chatId,
             result,
             audioCaption,
             reqData.title,
-            reqData.uploader,
-            actionButtons
+            reqData.uploader
           );
         } else {
-          const mediaCaption =
-`🎬 <b>ویدیو دانلود شده</b>
-━━━━━━━━━━━━━━━━━━━━
-${escapeHtml(reqData.title.slice(0, 120))}
-
-📦 <b>حجم:</b> ${result.fileSizeFormatted}
-👤 <b>سازنده / کانال:</b> ${escapeHtml(reqData.uploader)}
-🔗 @${botUsername}`;
+          const mediaCaption = `🎬 <b>${escapeHtml(reqData.title.slice(0, 120))}</b> (${result.fileSizeFormatted})`;
 
           await client.sendVideoFile(
             chatId,
             result,
-            mediaCaption,
-            actionButtons
+            mediaCaption
           );
         }
 
@@ -2201,20 +2143,12 @@ ${escapeHtml(reqData.title.slice(0, 120))}
           );
           const lighter = await downloadMedia(reqData.url, 'best_480').catch(() => downloadMedia(reqData.url, 'best_360'));
           if (lighter && lighter.fileSizeBytes <= MAX_TELEGRAM_BOT_SIZE) {
-            const mediaCaption =
-`🎬 <b>ویدیو (نسخه بهینه‌شده جهت پخش و ارسال در تلگرام)</b>
-━━━━━━━━━━━━━━━━━━━━
-${escapeHtml(reqData.title.slice(0, 120))}
-
-📦 <b>حجم فایل:</b> ${lighter.fileSizeFormatted}
-👤 <b>کانال / سازنده:</b> ${escapeHtml(reqData.uploader)}
-🔗 @${botUsername}`;
+            const mediaCaption = `🎬 <b>${escapeHtml(reqData.title.slice(0, 120))}</b> (${lighter.fileSizeFormatted})`;
 
             await client.sendVideoFile(
               chatId,
               lighter,
-              mediaCaption,
-              actionButtons
+              mediaCaption
             );
             await client.deleteMessage(chatId, progressMsg.message_id);
             sentLighter = true;
@@ -2257,34 +2191,22 @@ ${escapeHtml(reqData.title.slice(0, 120))}
 
         if (recoveryResult && recoveryResult.fileSizeBytes <= MAX_TELEGRAM_BOT_SIZE) {
           if (isAudioReq) {
-            const audioCaption =
-`🎵 <b>${escapeHtml(reqData.title.slice(0, 100))}</b>
-━━━━━━━━━━━━━━━━━━━━
-📦 <b>حجم:</b> ${recoveryResult.fileSizeFormatted}
-👤 <b>هنرمند / سازنده:</b> ${escapeHtml(reqData.uploader)}
-🔗 @${botUsername}`;
+            const audioCaption = `🎵 <b>${escapeHtml(reqData.title.slice(0, 120))}</b> (${recoveryResult.fileSizeFormatted})`;
 
             await client.sendAudioFile(
               chatId,
               recoveryResult,
               audioCaption,
               reqData.title,
-              reqData.uploader,
-              actionButtons
+              reqData.uploader
             );
           } else {
-            const mediaCaption =
-`🎬 <b>${escapeHtml(reqData.title.slice(0, 120))}</b>
-━━━━━━━━━━━━━━━━━━━━
-📦 <b>حجم:</b> ${recoveryResult.fileSizeFormatted}
-👤 <b>کانال / سازنده:</b> ${escapeHtml(reqData.uploader)}
-🔗 @${botUsername}`;
+            const mediaCaption = `🎬 <b>${escapeHtml(reqData.title.slice(0, 120))}</b> (${recoveryResult.fileSizeFormatted})`;
 
             await client.sendVideoFile(
               chatId,
               recoveryResult,
-              mediaCaption,
-              actionButtons
+              mediaCaption
             );
           }
 

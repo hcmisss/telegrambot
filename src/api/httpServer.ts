@@ -25,6 +25,16 @@ import {
 } from '../bot/telegramBot.ts';
 import { loadBotConfig, saveBotConfig, SUPER_ADMIN_ID } from '../services/configManager.ts';
 import { setHttpApiRunning } from '../services/controlService.ts';
+import {
+  analyzeMediaUrl,
+  startBackgroundDownloadJob,
+  getDownloadJobStatus,
+  listDownloadHistory,
+  clearDownloadHistory,
+  resolveDownloadJobFile,
+  getEngineCapabilities,
+  cleanupExpiredDownloadFiles,
+} from '../services/webDownloaderService.ts';
 import { SlidingWindowRateLimiter, validateSafeHttpUrl } from '../utils/resilience.ts';
 
 export function requireStrictAdminKey(
@@ -54,10 +64,13 @@ export function createInternalApiApp(): express.Express {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    // Keep X-Frame-Options strict on API endpoints while allowing preview iframe on web UI pages
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('X-Frame-Options', 'DENY');
+    }
     next();
   });
 
@@ -72,24 +85,48 @@ export function createInternalApiApp(): express.Express {
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
     const check = limiter.check(`${ip}:${req.path}`);
     if (!check.allowed) {
-      return res.status(429).json({ error: 'تعداد درخواست‌ها بیش از حد مجاز است.' });
+      return res.status(429).json({
+        error: 'تعداد درخواست‌ها بیش از حد مجاز است. لطفاً کمی صبر کنید.',
+        errorEn: 'Too many requests. Please wait a moment and try again.',
+      });
     }
     next();
   };
 
-  // Healthcheck endpoint for Cloud Run / PM2 / Docker / systemd monitoring
-  app.get(['/', '/health', '/api/ping'], (_req, res) => {
+  const buildHealthPayload = () => {
     const state = getBotState();
-    res.json({
+    return {
       status: 'ok',
       service: 'telegram-boy-bot',
-      mode: 'serverless',
+      mode: 'universal-downloader',
       uptime: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
       botActive: state.isActive,
       isWebhookMode: state.isWebhookMode,
       memoryRssMb: Number((process.memoryUsage().rss / 1024 / 1024).toFixed(1)),
+    };
+  };
+
+  // Web UI disabled per user request — 100% focus on Telegram Bot and API backend
+  app.get('/', (_req, res) => {
+    return res.json({
+      status: 'ok',
+      service: 'telegram-boy-bot',
+      mode: 'telegram-bot-pure',
+      message: 'Website UI is disabled per user request. Telegram Bot is 100% active.',
+      uptime: Math.floor(process.uptime()),
+      timestamp: new Date().toISOString(),
     });
+  });
+
+  // Healthcheck endpoints for Cloud Run / PM2 / Docker / systemd monitoring
+  app.get(['/health', '/api/ping'], (_req, res) => {
+    res.json(buildHealthPayload());
+  });
+
+  // Web UI static files intentionally disabled (100% Telegram Bot mode)
+  app.get(['/index.html', '/app.js', '/styles.css'], (_req, res) => {
+    res.status(404).json({ status: 'disabled', message: 'Website UI is disabled; use the Telegram Bot.' });
   });
 
   // Zero-GitHub One-Click Ubuntu Server Installer script
@@ -101,6 +138,151 @@ export function createInternalApiApp(): express.Express {
       res.send(content);
     } catch {
       res.status(404).send('#!/usr/bin/env bash\necho "Installer script not found"\nexit 1\n');
+    }
+  });
+
+  // =========================================================================
+  // Universal Social Media Downloader API (shared backend with Telegram Bot)
+  // =========================================================================
+
+  app.get('/api/downloader/engines', async (_req, res) => {
+    try {
+      cleanupExpiredDownloadFiles();
+      const caps = await getEngineCapabilities();
+      res.json({ success: true, ...caps });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to inspect downloader engines' });
+    }
+  });
+
+  const localizeDownloaderErrorEn = (msg: string): string => {
+    if (msg.includes('داخلی')) return 'Private, loopback, or internal network URLs are blocked for security.';
+    if (msg.includes('http و https')) return 'Only public http:// and https:// URLs are supported.';
+    if (msg.includes('آدرس لینک نامعتبر')) return 'Invalid URL format. Please enter a complete public http:// or https:// link.';
+    if (msg.includes('gallery-dl')) return 'Gallery downloads require the Python microservice with gallery-dl running on your server.';
+    return msg;
+  };
+
+  app.post('/api/downloader/info', mediaRateLimiter, async (req, res) => {
+    try {
+      const { url } = req.body || {};
+      if (!url || typeof url !== 'string' || !url.trim()) {
+        return res.status(400).json({
+          success: false,
+          error: 'لطفاً یک لینک معتبر وارد کنید.',
+          errorEn: 'Please enter a valid URL.',
+        });
+      }
+      const info = await analyzeMediaUrl(url.trim());
+      res.json({ success: true, info });
+    } catch (err: any) {
+      const msg = String(err?.message || 'خطا در تحلیل لینک.');
+      res.status(400).json({
+        success: false,
+        error: msg,
+        errorEn: localizeDownloaderErrorEn(msg),
+      });
+    }
+  });
+
+  app.post('/api/downloader/download', mediaRateLimiter, (req, res) => {
+    try {
+      const { url, qualityId, quality, formatType, title, uploader, thumbnail, duration } = req.body || {};
+      if (!url || typeof url !== 'string' || !url.trim()) {
+        return res.status(400).json({
+          success: false,
+          error: 'آدرس URL ارسال نشده است.',
+          errorEn: 'URL is required.',
+        });
+      }
+
+      const job = startBackgroundDownloadJob({
+        url: url.trim(),
+        qualityId: typeof qualityId === 'string' ? qualityId : typeof quality === 'string' ? quality : undefined,
+        formatType: formatType === 'audio' || formatType === 'gallery' ? formatType : 'video',
+        title: typeof title === 'string' ? title : undefined,
+        uploader: typeof uploader === 'string' ? uploader : undefined,
+        thumbnail: typeof thumbnail === 'string' ? thumbnail : undefined,
+        duration: typeof duration === 'number' ? duration : undefined,
+        source: 'web',
+      });
+
+      res.status(202).json({
+        success: true,
+        id: job.id,
+        job,
+        statusUrl: `/api/downloader/status/${job.id}`,
+      });
+    } catch (err: any) {
+      const msg = String(err?.message || 'خطا در شروع دانلود.');
+      res.status(400).json({
+        success: false,
+        error: msg,
+        errorEn: localizeDownloaderErrorEn(msg),
+      });
+    }
+  });
+
+  app.get('/api/downloader/status/:id', (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const job = getDownloadJobStatus(id);
+    if (!job) {
+      return res.status(404).json({
+        success: false,
+        error: 'شناسه دانلود یافت نشد.',
+        errorEn: 'Download job not found.',
+      });
+    }
+    res.json({ success: true, job });
+  });
+
+  app.get('/api/downloader/file/:id', (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const file = resolveDownloadJobFile(id);
+      if (!file) {
+        return res.status(404).json({
+          success: false,
+          error: 'فایل مورد نظر منقضی شده یا یافت نشد.',
+          errorEn: 'File not found or expired.',
+        });
+      }
+
+      const asciiFallback = file.fileName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'download';
+      const encodedName = encodeURIComponent(file.fileName);
+
+      res.setHeader('Content-Length', file.sizeBytes);
+      res.setHeader('Content-Type', file.mimeType);
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`
+      );
+      res.setHeader('Cache-Control', 'private, no-store');
+
+      fs.createReadStream(file.fullPath).pipe(res);
+    } catch (err) {
+      console.error('Downloader file stream error:', err);
+      res.status(500).json({ success: false, error: 'خطا در ارسال فایل' });
+    }
+  });
+
+  app.get('/api/downloader/history', (req, res) => {
+    try {
+      const rawLimit = Number(req.query.limit || 20);
+      const limit = Number.isFinite(rawLimit) ? rawLimit : 20;
+      const items = listDownloadHistory(limit);
+      res.json({ success: true, items });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to read history' });
+    }
+  });
+
+  app.delete('/api/downloader/history', mediaRateLimiter, (_req, res) => {
+    try {
+      const cleared = clearDownloadHistory();
+      res.json({ success: true, cleared });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to clear history' });
     }
   });
 
@@ -120,12 +302,21 @@ export function createInternalApiApp(): express.Express {
     }
   });
 
-  // Temporary file download endpoint (only used if APP_URL is configured for files >50MB)
+  // Legacy temporary file download endpoint (preserved for compatibility)
   app.get('/api/media/file/:id', (req, res) => {
     try {
       const fileId = req.params.id;
       if (!/^[a-zA-Z0-9-]{8,64}$/.test(fileId)) {
         return res.status(400).json({ error: 'شناسه فایل نامعتبر است.' });
+      }
+
+      const resolvedJob = resolveDownloadJobFile(fileId);
+      if (resolvedJob) {
+        const asciiFallback = resolvedJob.fileName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'download';
+        res.setHeader('Content-Length', resolvedJob.sizeBytes);
+        res.setHeader('Content-Type', resolvedJob.mimeType);
+        res.setHeader('Content-Disposition', `attachment; filename="${asciiFallback}"`);
+        return fs.createReadStream(resolvedJob.fullPath).pipe(res);
       }
 
       const downloadDir = path.resolve('/tmp/downloads');

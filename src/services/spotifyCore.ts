@@ -8,7 +8,10 @@ import {
   validatePublicHttpUrl,
   searchYouTubePureHttp,
   resolveYouTubeMedia,
+  searchSoundCloudTrackUrl,
+  resolveSoundCloudMedia,
   fetchMediaBytes,
+  scoreTrackCandidateMatch,
   BROWSER_USER_AGENT,
 } from './serverlessMedia.ts';
 
@@ -19,6 +22,7 @@ export interface SpotifyTrackInfo {
   artist: string;
   album: string;
   year?: string;
+  durationSec?: number;
   thumbnail: string;
   previewUrl?: string;
 }
@@ -171,6 +175,7 @@ export async function extractSpotifyInfo(rawUrl: string): Promise<SpotifyTrackIn
   let artist = '';
   let album = 'Single';
   let year = '';
+  let durationSec: number | undefined;
   let thumbnail = '';
   let previewUrl = '';
 
@@ -195,9 +200,15 @@ export async function extractSpotifyInfo(rawUrl: string): Promise<SpotifyTrackIn
             if (entity.name) title = entity.name;
             if (Array.isArray(entity.artists) && entity.artists.length > 0) {
               artist = entity.artists.map((a: any) => a.name).filter(Boolean).join(', ');
+            } else if (typeof entity.subtitle === 'string' && entity.subtitle.trim()) {
+              artist = entity.subtitle.trim();
             }
             if (entity.album?.name) album = entity.album.name;
+            if (typeof entity.duration === 'number' && entity.duration > 0) {
+              durationSec = Math.round(entity.duration / 1000);
+            }
             if (entity.album?.images?.[0]?.url) thumbnail = entity.album.images[0].url;
+            else if (entity.coverArt?.sources?.[0]?.url) thumbnail = entity.coverArt.sources[0].url;
             if (entity.audioPreview?.url) previewUrl = entity.audioPreview.url;
             if (typeof entity.releaseDate === 'string') {
               year = entity.releaseDate.slice(0, 4);
@@ -270,6 +281,7 @@ export async function extractSpotifyInfo(rawUrl: string): Promise<SpotifyTrackIn
     artist,
     album: album || 'Single',
     year,
+    durationSec,
     thumbnail,
     previewUrl: previewUrl || undefined,
   };
@@ -300,14 +312,31 @@ export async function downloadSpotifyTrackPure(
     queries.push(`${cleanTitle} audio`);
   }
 
+  const expectedMatch = {
+    title: isPlaceholderTitle ? '' : spotifyInfo.title,
+    artist: spotifyInfo.artist,
+    durationSec: spotifyInfo.durationSec,
+  };
+
   const triedVideoIds = new Set<string>();
   for (const searchQuery of queries) {
     try {
-      const ytId = await searchYouTubePureHttp(searchQuery);
+      const ytId = await searchYouTubePureHttp(searchQuery, expectedMatch);
       if (!ytId || triedVideoIds.has(ytId)) continue;
       triedVideoIds.add(ytId);
 
       const ytPkg = await resolveYouTubeMedia(`https://www.youtube.com/watch?v=${ytId}`);
+      if (cleanTitle) {
+        const verifiedScore = scoreTrackCandidateMatch(expectedMatch, {
+          title: ytPkg.title,
+          channel: ytPkg.uploader,
+          durationSec: ytPkg.duration,
+        });
+        if (verifiedScore < 10) {
+          continue;
+        }
+      }
+
       const audioStreams = ytPkg.streams.filter((s) => s.type === 'audio');
       for (const audioStream of audioStreams) {
         if (audioStream.sizeBytes && audioStream.sizeBytes > maxBytes) continue;
@@ -342,6 +371,59 @@ export async function downloadSpotifyTrackPure(
             };
           }
         } catch {}
+      }
+    } catch {}
+  }
+
+  // Tier 2: SoundCloud full-track pure-HTTP fallback (zero bot-wall, full song stream!)
+  const scQueries = [
+    cleanTitle && cleanArtist && cleanArtist !== 'Unknown Artist' ? `${cleanArtist} ${cleanTitle}` : '',
+    cleanTitle,
+  ].filter(Boolean);
+  for (const scQuery of scQueries) {
+    try {
+      const scUrl = await searchSoundCloudTrackUrl(scQuery, expectedMatch);
+      if (!scUrl) continue;
+      const scPkg = await resolveSoundCloudMedia(scUrl);
+      if (cleanTitle) {
+        const verifiedScScore = scoreTrackCandidateMatch(expectedMatch, {
+          title: scPkg.title,
+          channel: scPkg.uploader,
+          durationSec: scPkg.duration,
+        });
+        if (verifiedScScore < 10) {
+          continue;
+        }
+      }
+      const scStream = scPkg.streams.find((s) => s.type === 'audio');
+      if (!scStream) continue;
+      const fetched = await fetchMediaBytes(scStream.url, {
+        maxBytes,
+        timeoutMs,
+        headers: scStream.headers,
+      });
+      if (fetched.bytes.byteLength > 80_000) {
+        const ext = (scStream.ext === 'm4a' || fetched.contentType.includes('mp4')) ? 'm4a' : 'mp3';
+        const safeName =
+          `${cleanArtist && cleanArtist !== 'Unknown Artist' ? cleanArtist + ' - ' : ''}${cleanTitle || 'track'}`
+            .replace(/[^a-zA-Z0-9\u0600-\u06FF _-]/g, '')
+            .trim()
+            .slice(0, 60) || fileId;
+        return {
+          id: fileId,
+          bytes: fetched.bytes,
+          directUrl: scStream.url,
+          mimeType: ext === 'm4a' ? 'audio/mp4' : 'audio/mpeg',
+          ext,
+          fileName: `${safeName}.${ext}`,
+          fileSizeBytes: fetched.bytes.byteLength,
+          fileSizeFormatted: formatFileSize(fetched.bytes.byteLength),
+          title: spotifyInfo.title,
+          artist: spotifyInfo.artist,
+          album: spotifyInfo.album,
+          thumbnail: spotifyInfo.thumbnail,
+          isAudioPreviewOnly: false,
+        };
       }
     } catch {}
   }

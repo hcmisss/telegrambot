@@ -74,13 +74,13 @@ $SUDO apt-get update -y
 $SUDO apt-get install -y --no-install-recommends \
   ca-certificates curl git ffmpeg python3 python3-venv python3-pip openssl
 
-echo "==> [2/4] Setting up isolated Python virtual environment (.venv) with latest yt-dlp & FastAPI..."
+echo "==> [2/4] Setting up isolated Python virtual environment (.venv) with latest yt-dlp, gallery-dl & FastAPI..."
 if [[ ! -d .venv ]]; then
   python3 -m venv .venv
 fi
 .venv/bin/pip install --upgrade pip
 .venv/bin/pip install -r requirements.txt
-.venv/bin/pip install --upgrade yt-dlp
+.venv/bin/pip install --upgrade yt-dlp gallery-dl
 
 if [[ "$BACKEND_ONLY" == "false" ]]; then
   echo "==> [3/4] Checking Node.js 22+ & installing bot dependencies..."
@@ -156,7 +156,7 @@ if [[ "$BACKEND_ONLY" == "false" ]]; then
   fi
 fi
 
-chmod +x scripts/ubuntu-setup.sh scripts/ubuntu-start.sh 2>/dev/null || true
+chmod +x scripts/ubuntu-setup.sh scripts/ubuntu-start.sh scripts/ubuntu-watchdog.sh scripts/ubuntu-update.sh 2>/dev/null || true
 
 echo ""
 echo "✅ Ubuntu standalone setup complete!"

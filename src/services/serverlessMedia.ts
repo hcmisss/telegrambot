@@ -454,7 +454,7 @@ export async function fetchMediaBytes(
   }
 
   const finalUrl = res.url ? validatePublicHttpUrl(res.url) : safeUrl;
-  const contentType = (res.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim();
+  const contentType = (res.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
   const totalBytes = Number(res.headers.get('content-length') || '0') || 0;
 
   // Transparent HLS (.m3u8) fMP4 / MP3 segment assembler (used by SoundCloud native streams, zero ffmpeg!)
@@ -462,6 +462,10 @@ export async function fetchMediaBytes(
     contentType.includes('mpegurl') ||
     /\.m3u8(\?|$)/i.test(finalUrl) ||
     finalUrl.includes('/playlist.m3u8');
+
+  if (!isM3u8 && isHtmlOrNonMediaPayload(contentType)) {
+    throw new Error('سرور مبدا به جای فایل مدیا یک صفحه HTML یا چالش امنیتی برگرداند.');
+  }
 
   if (isM3u8) {
     const playlistText = await res.text();
@@ -546,6 +550,9 @@ export async function fetchMediaBytes(
     if (bytes.byteLength > maxBytes) {
       throw new Error(`حجم فایل (${formatFileSize(bytes.byteLength)}) بیشتر از سقف مجاز است.`);
     }
+    if (isHtmlOrNonMediaPayload(contentType, bytes)) {
+      throw new Error('فایل دریافتی معتبر نیست (صفحه HTML به جای مدیا دریافت شد).');
+    }
     options.onProgress?.({ percent: 100, stage: 'uploading' });
     return { bytes, contentType, finalUrl };
   }
@@ -596,6 +603,10 @@ export async function fetchMediaBytes(
     offset += c.byteLength;
   }
 
+  if (isHtmlOrNonMediaPayload(contentType, merged)) {
+    throw new Error('فایل دریافتی معتبر نیست (صفحه HTML به جای مدیا دریافت شد).');
+  }
+
   options.onProgress?.({
     percent: 98,
     downloadedFormatted: formatFileSize(received),
@@ -606,12 +617,119 @@ export async function fetchMediaBytes(
   return { bytes: merged, contentType, finalUrl };
 }
 
+export interface ExpectedTrackMatch {
+  title?: string;
+  artist?: string;
+  durationSec?: number;
+}
+
+export interface YouTubeSearchCandidate {
+  videoId: string;
+  title: string;
+  channel: string;
+  durationSec: number;
+}
+
+export function parseYouTubeDurationText(text: string): number {
+  const parts = String(text || '').trim().split(':').map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+function normalizeMatchText(raw: string): string {
+  return (raw || '')
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractMatchTokens(raw: string): string[] {
+  const stop = new Set(['the', 'and', 'feat', 'ft', 'official', 'audio', 'video', 'lyrics', 'lyric', 'hd', 'hq', 'music', 'topic', 'a', 'an', 'of', 'in', 'to']);
+  return normalizeMatchText(raw)
+    .split(' ')
+    .filter((w) => w.length >= 2 && !stop.has(w));
+}
+
 /**
- * Pure-HTTP YouTube Search (returns first matching videoId)
+ * Pure spotDL-inspired track match scorer (artist + title token alignment + duration accuracy - cover/remix penalty).
  */
-export async function searchYouTubePureHttp(query: string): Promise<string | null> {
+export function scoreTrackCandidateMatch(
+  expected: ExpectedTrackMatch,
+  candidate: { title: string; channel?: string; durationSec?: number }
+): number {
+  const candTitleRaw = (candidate.title || '').toLowerCase();
+  const candChannelRaw = (candidate.channel || '').toLowerCase();
+  const candCombined = `${normalizeMatchText(candidate.title)} ${normalizeMatchText(candidate.channel || '')}`;
+  const expTitleRaw = (expected.title || '').toLowerCase();
+
+  let score = 0;
+
+  // 1. Title token overlap (strictly required if expected title has meaningful tokens)
+  const titleTokens = extractMatchTokens(expected.title || '');
+  if (titleTokens.length > 0) {
+    let matchedTitleTokens = 0;
+    for (const tok of titleTokens) {
+      if (candCombined.includes(tok)) matchedTitleTokens++;
+    }
+    const titleRatio = matchedTitleTokens / titleTokens.length;
+    if (titleRatio === 0) return -1000;
+    if (titleTokens.length >= 2 && titleRatio < 0.45) return -500;
+    score += Math.round(titleRatio * 60);
+  }
+
+  // 2. Artist token overlap (in candidate title or channel/uploader)
+  const artistTokens = extractMatchTokens((expected.artist || '').split(',')[0]);
+  if (artistTokens.length > 0 && !(expected.artist || '').toLowerCase().includes('unknown')) {
+    let matchedArtistTokens = 0;
+    for (const tok of artistTokens) {
+      if (candCombined.includes(tok)) matchedArtistTokens++;
+    }
+    const artistRatio = matchedArtistTokens / artistTokens.length;
+    if (artistRatio > 0) {
+      score += Math.round(artistRatio * 40);
+    } else {
+      score -= 30;
+    }
+  }
+
+  // 3. Official / Topic audio preference
+  if (candChannelRaw.endsWith('- topic') || candChannelRaw.includes('vevo') || candTitleRaw.includes('official audio')) {
+    score += 12;
+  }
+
+  // 4. Penalize unwanted remixes, covers, live, sped up, slowed, or 1-hour loops unless target asks for them
+  const unwantedTags = ['remix', 'cover', 'nightcore', 'slowed', 'reverb', 'sped up', 'karaoke', 'instrumental', '8d audio', 'reaction', '1 hour', '10 hours', 'mashup', 'live at', 'tutorial'];
+  for (const tag of unwantedTags) {
+    if (candTitleRaw.includes(tag) && !expTitleRaw.includes(tag)) {
+      score -= 45;
+    }
+  }
+
+  // 5. Duration proximity check (prevents 30s teasers, loops, or wrong versions!)
+  const expDur = expected.durationSec || 0;
+  const candDur = candidate.durationSec || 0;
+  if (expDur >= 30 && candDur > 0) {
+    const diff = Math.abs(expDur - candDur);
+    if (diff <= 10) score += 35;
+    else if (diff <= 25) score += 18;
+    else if (diff <= 45) score += 0;
+    else if (diff <= 90) score -= 45;
+    else return -800;
+  }
+
+  return score;
+}
+
+/**
+ * Pure-HTTP YouTube Search returning multiple parsed candidates with title, channel & duration.
+ */
+export async function searchYouTubeCandidatesPureHttp(query: string, limit = 8): Promise<YouTubeSearchCandidate[]> {
   const cleanQuery = query.trim();
-  if (!cleanQuery) return null;
+  if (!cleanQuery) return [];
 
   try {
     const res = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
@@ -634,15 +752,71 @@ export async function searchYouTubePureHttp(query: string): Promise<string | nul
       signal: AbortSignal.timeout(12_000),
     });
 
-    if (!res.ok) return null;
-    const text = await res.text();
-    const match = text.match(/"videoRenderer"\s*:\s*\{\s*"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"/);
-    if (match?.[1]) return match[1];
-    const fallbackMatch = text.match(/"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"/);
-    return fallbackMatch?.[1] || null;
+    if (!res.ok) return [];
+    const data: any = await res.json().catch(() => null);
+    if (!data) return [];
+
+    const candidates: YouTubeSearchCandidate[] = [];
+    const seen = new Set<string>();
+    const walk = (node: any) => {
+      if (!node || typeof node !== 'object' || candidates.length >= limit) return;
+      if (node.videoRenderer && typeof node.videoRenderer.videoId === 'string') {
+        const vr = node.videoRenderer;
+        const vid = String(vr.videoId);
+        if (/^[A-Za-z0-9_-]{11}$/.test(vid) && !seen.has(vid)) {
+          seen.add(vid);
+          const title = String(
+            vr.title?.runs?.map((r: any) => r?.text || '').join('') ||
+            vr.title?.simpleText ||
+            ''
+          ).trim();
+          const channel = String(
+            vr.ownerText?.runs?.[0]?.text ||
+            vr.longBylineText?.runs?.[0]?.text ||
+            ''
+          ).trim();
+          const lengthText = String(vr.lengthText?.simpleText || vr.lengthText?.runs?.[0]?.text || '').trim();
+          candidates.push({
+            videoId: vid,
+            title,
+            channel,
+            durationSec: parseYouTubeDurationText(lengthText),
+          });
+        }
+        return;
+      }
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item);
+      } else {
+        for (const key of Object.keys(node)) walk(node[key]);
+      }
+    };
+    walk(data);
+    return candidates;
   } catch {
-    return null;
+    return [];
   }
+}
+
+/**
+ * Pure-HTTP YouTube Search (scores candidates against expected track metadata when provided)
+ */
+export async function searchYouTubePureHttp(query: string, expected?: ExpectedTrackMatch): Promise<string | null> {
+  const candidates = await searchYouTubeCandidatesPureHttp(query, 8);
+  if (candidates.length === 0) return null;
+  if (!expected || (!expected.title && !expected.artist && !expected.durationSec)) {
+    return candidates[0].videoId;
+  }
+  let bestId: string | null = null;
+  let bestScore = -20;
+  for (const cand of candidates) {
+    const sc = scoreTrackCandidateMatch(expected, cand);
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestId = cand.videoId;
+    }
+  }
+  return bestId;
 }
 
 /**
@@ -674,6 +848,45 @@ export function parseHlsPlaylistUrls(m3u8Text: string, baseUrl: string): string[
     pushSafe(line);
   }
   return urls;
+}
+
+/**
+ * Detects HTML/Turnstile/JSON error pages returned instead of real binary media.
+ */
+export function isHtmlOrNonMediaPayload(contentType: string, bytes?: Uint8Array): boolean {
+  const ct = (contentType || '').toLowerCase().split(';')[0].trim();
+  if (
+    ct === 'text/html' ||
+    ct === 'application/xhtml+xml' ||
+    ct === 'text/xml' ||
+    ct === 'application/xml' ||
+    ct === 'application/json' ||
+    ct === 'text/plain'
+  ) {
+    return true;
+  }
+  if (bytes && bytes.byteLength > 0) {
+    const sampleLen = Math.min(bytes.byteLength, 256);
+    let head = '';
+    for (let i = 0; i < sampleLen; i++) {
+      const ch = bytes[i];
+      if (ch === 0) return false;
+      head += String.fromCharCode(ch);
+    }
+    const trimmed = head.trimStart().toLowerCase();
+    if (
+      trimmed.startsWith('<!doctype') ||
+      trimmed.startsWith('<html') ||
+      trimmed.startsWith('<head') ||
+      trimmed.startsWith('<script') ||
+      trimmed.startsWith('<body') ||
+      trimmed.startsWith('<?xml') ||
+      trimmed.startsWith('{"error"')
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -748,6 +961,7 @@ async function convertViaNotube(
     });
     if (!r2.ok) return null;
     const t2 = await r2.text();
+    if (/turnstile|cf-turnstile|captcha|<script|<html|<!doctype/i.test(t2)) return null;
     if (!t2.includes('OK') && !t2.includes(String(j1.token))) return null;
 
     const r3 = await fetch(`https://notube.net/en/download?token=${encodeURIComponent(String(j1.token))}`, {
@@ -758,6 +972,20 @@ async function convertViaNotube(
     const html = await r3.text();
     const downloadUrl = parseNotubeDownloadLink(html);
     if (!downloadUrl) return null;
+
+    // Verify the download link actually serves binary media (not an HTML/expired redirect)
+    const probe = await fetch(downloadUrl, {
+      method: 'GET',
+      headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://notube.net/', Range: 'bytes=0-63' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8_000),
+    }).catch(() => null);
+    if (!probe || !probe.ok) return null;
+    const probeCt = (probe.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const probeBytes = new Uint8Array(await probe.arrayBuffer());
+    if (isHtmlOrNonMediaPayload(probeCt, probeBytes)) {
+      return null;
+    }
 
     return { downloadUrl, sizeBytes, title: decodedTitle };
   } catch {
@@ -951,159 +1179,113 @@ export async function resolveYouTubeMedia(rawUrl: string): Promise<ResolvedMedia
 }
 
 /**
- * Pure-HTTP Instagram Reels / Posts / Carousels extractor using Telegram-preview mirrors + Embed fallback
+ * Pure TypeScript base-radix Hunter payload decoder (ZERO eval) for SnapSave responses.
+ */
+export function decodeSnapSaveHunterPayload(scriptText: string): string | null {
+  const m = (scriptText || '').match(/\("([^"]+)",\s*(\d+),\s*"([^"]+)",\s*(\d+),\s*(\d+),\s*(\d+)\)\s*\)\s*;?\s*$/);
+  if (!m) return null;
+  const [, h, , n, tStr, eStr] = m;
+  const t = Number(tStr);
+  const e = Number(eStr);
+  if (!h || !n || !Number.isFinite(t) || !Number.isFinite(e) || e <= 1 || e > 36 || e >= n.length) {
+    return null;
+  }
+  const alpha = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/';
+  const baseChars = alpha.slice(0, e);
+  const delim = n[e];
+  const toDec = (d: string): number =>
+    d
+      .split('')
+      .reverse()
+      .reduce((acc, ch, idx) => {
+        const pos = baseChars.indexOf(ch);
+        return pos !== -1 ? acc + pos * Math.pow(e, idx) : acc;
+      }, 0);
+
+  let raw = '';
+  for (let i = 0; i < h.length; i++) {
+    let s = '';
+    while (i < h.length && h[i] !== delim) {
+      s += h[i];
+      i++;
+    }
+    for (let j = 0; j < n.length; j++) {
+      s = s.split(n[j]).join(String(j));
+    }
+    if (s) {
+      raw += String.fromCharCode(toDec(s) - t);
+    }
+  }
+  try {
+    return decodeURIComponent(escape(raw));
+  } catch {
+    return raw;
+  }
+}
+
+async function probeMediaContentType(
+  url: string,
+  headers: Record<string, string>
+): Promise<'video' | 'photo' | 'invalid'> {
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { ...headers, Range: 'bytes=0-31' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(7_000),
+    });
+    if (!res.ok) return 'invalid';
+    const ct = (res.headers.get('content-type') || '').toLowerCase().split(';')[0].trim();
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (isHtmlOrNonMediaPayload(ct, buf)) return 'invalid';
+    if (ct.startsWith('video/') || /\.mp4(\?|$)/i.test(res.url || url)) return 'video';
+    if (ct.startsWith('image/')) return 'photo';
+    // Check ISO BMFF / ftyp video magic bytes
+    if (buf.byteLength >= 8 && buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70) {
+      return 'video';
+    }
+    // JPEG / PNG / WebP magic bytes
+    if (buf.byteLength >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return 'photo';
+    }
+    return 'invalid';
+  } catch {
+    return 'invalid';
+  }
+}
+
+/**
+ * Pure-HTTP Instagram Reels / Posts / Carousels extractor using:
+ *   Tier 1: Official Instagram Embed contextJSON parser (posts, reels, full carousels)
+ *   Tier 2: SnapSave pure-TS Hunter decoder (reels & clips blocked from embed)
+ *   Tier 3: Verified Preview Mirrors (uuinstagram, eeinstagram, zzinstagram, fxig, kkinstagram) with live content-type probe
+ *   Tier 4: Embed raw HTML regex + SnapInsta fallback
  */
 export async function resolveInstagramMedia(rawUrl: string): Promise<ResolvedMediaPackage> {
-  const cleanUrl = validatePublicHttpUrl(identifyPlatform(rawUrl).cleanUrl);
+  let cleanUrl = validatePublicHttpUrl(identifyPlatform(rawUrl).cleanUrl);
+
+  // Follow /share/ links to canonical /reel/... or /p/... URL first
+  if (/instagram\.com\/share\//i.test(cleanUrl)) {
+    try {
+      const redir = await fetch(cleanUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: { 'User-Agent': BROWSER_USER_AGENT },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (redir.url && !redir.url.includes('/accounts/login')) {
+        cleanUrl = validatePublicHttpUrl(identifyPlatform(redir.url).cleanUrl);
+      }
+    } catch {}
+  }
+
   const shortcode = extractInstagramShortcode(cleanUrl) || extractInstagramShortcode(rawUrl);
   if (!shortcode) {
     throw new Error('لینک اینستاگرام معتبر نیست.');
   }
 
-  const isReel = /\/reel(s)?\//i.test(cleanUrl);
+  const isReel = /\/reels?\//i.test(cleanUrl);
   const pathPrefix = isReel ? 'reel' : 'p';
-
-  const mirrors = [
-    { origin: 'https://www.eeinstagram.com', url: `https://www.eeinstagram.com/${pathPrefix}/${shortcode}/` },
-    { origin: 'https://www.kkinstagram.com', url: `https://www.kkinstagram.com/${pathPrefix}/${shortcode}/` },
-    { origin: 'https://www.ddinstagram.com', url: `https://www.ddinstagram.com/${pathPrefix}/${shortcode}/` },
-    { origin: 'https://www.instagramez.com', url: `https://www.instagramez.com/${pathPrefix}/${shortcode}/` },
-  ];
-
-  for (const mirror of mirrors) {
-    try {
-      const res = await fetch(mirror.url, {
-        headers: {
-          'User-Agent': TELEGRAM_PREVIEW_UA,
-          'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
-        },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(12_000),
-      });
-      if (!res.ok) continue;
-      const html = await res.text();
-      const parsed = parsePreviewMirrorMetaHtml(html, mirror.origin);
-
-      const streams: DirectMediaStream[] = [];
-      for (const vidUrl of parsed.videos) {
-        streams.push({
-          url: vidUrl,
-          type: 'video',
-          ext: 'mp4',
-          mimeType: 'video/mp4',
-          qualityId: 'best_720',
-          labelFa: '🎬 دانلود ویدیو اینستاگرام (MP4)',
-          headers: { 'User-Agent': TELEGRAM_PREVIEW_UA },
-          requiresProxyUpload: false,
-        });
-      }
-
-      if (streams.length === 0) {
-        for (const imgUrl of parsed.images) {
-          streams.push({
-            url: imgUrl,
-            type: 'photo',
-            ext: 'jpg',
-            mimeType: 'image/jpeg',
-            qualityId: 'photo',
-            labelFa: '🖼 دانلود تصویر اینستاگرام',
-            headers: { 'User-Agent': TELEGRAM_PREVIEW_UA },
-            requiresProxyUpload: false,
-          });
-        }
-      }
-
-      // Probe additional carousel slides if this is a /p/ post on eeinstagram
-      if (!isReel && mirror.origin.includes('eeinstagram.com') && streams.length === 1) {
-        const firstUrl = streams[0].url;
-        const baseMatch = firstUrl.match(/^(https:\/\/www\.eeinstagram\.com\/(videos|images)\/[A-Za-z0-9_-]+\/)1(\?.*)?$/i);
-        if (baseMatch) {
-          for (let slide = 2; slide <= 5; slide++) {
-            const nextVideo = `https://www.eeinstagram.com/videos/${shortcode}/${slide}?audio=1`;
-            const nextImg = `https://www.eeinstagram.com/images/${shortcode}/${slide}`;
-            try {
-              const probeImg = await fetch(nextImg, {
-                method: 'HEAD',
-                headers: { 'User-Agent': TELEGRAM_PREVIEW_UA },
-                redirect: 'follow',
-                signal: AbortSignal.timeout(4000),
-              });
-              const ct = probeImg.headers.get('content-type') || '';
-              if (probeImg.ok && ct.startsWith('image/')) {
-                streams.push({
-                  url: probeImg.url || nextImg,
-                  type: 'photo',
-                  ext: 'jpg',
-                  mimeType: 'image/jpeg',
-                  qualityId: `slide_${slide}`,
-                  labelFa: `🖼 اسلاید ${slide}`,
-                  headers: { 'User-Agent': TELEGRAM_PREVIEW_UA },
-                });
-                continue;
-              }
-              const probeVid = await fetch(nextVideo, {
-                method: 'HEAD',
-                headers: { 'User-Agent': TELEGRAM_PREVIEW_UA },
-                redirect: 'follow',
-                signal: AbortSignal.timeout(4000),
-              });
-              const vct = probeVid.headers.get('content-type') || '';
-              if (probeVid.ok && vct.startsWith('video/')) {
-                streams.push({
-                  url: probeVid.url || nextVideo,
-                  type: 'video',
-                  ext: 'mp4',
-                  mimeType: 'video/mp4',
-                  qualityId: `slide_${slide}`,
-                  labelFa: `🎬 اسلاید ${slide}`,
-                  headers: { 'User-Agent': TELEGRAM_PREVIEW_UA },
-                });
-                continue;
-              }
-              break;
-            } catch {
-              break;
-            }
-          }
-        }
-      }
-
-      if (streams.length > 0) {
-        return {
-          url: cleanUrl,
-          platform: 'instagram',
-          platformNameFa: 'اینستاگرام',
-          platformNameEn: 'Instagram',
-          title: parsed.title,
-          caption: parsed.caption,
-          uploader: parsed.uploader,
-          thumbnail: parsed.images[0] || '',
-          duration: 0,
-          durationFormatted: 'نامشخص',
-          streams,
-          availableFormats: [
-            {
-              id: 'best_720',
-              label: '🎬 MP4 Video',
-              labelFa: '🎬 دانلود ویدیو اینستاگرام',
-              resolution: 'Original',
-              ext: 'mp4',
-              qualityRank: 1,
-            },
-            {
-              id: 'best_audio',
-              label: '🎵 Extract Audio',
-              labelFa: '🎵 استخراج صدای ویدیو',
-              resolution: 'Audio',
-              ext: 'm4a',
-              isAudioOnly: true,
-              qualityRank: 2,
-            },
-          ],
-        };
-      }
-    } catch {}
-  }
 
   function decodeHtmlAndJsonUrl(raw: string): string {
     return raw
@@ -1113,42 +1295,165 @@ export async function resolveInstagramMedia(rawUrl: string): Promise<ResolvedMed
       .trim();
   }
 
-  // Tier 4: Public Instagram CDN JSON API fallback
+  let fallbackTitle = 'Instagram Post';
+  let fallbackCaption = '';
+  let fallbackUploader = 'اینستاگرام';
+  let fallbackThumb = '';
+  let embedHtmlCache = '';
+
+  // Tier 1: Direct Instagram public embed contextJSON parser (supports posts, carousels & videos)
   try {
-    const apiUrl = `https://snapinsta.app/action.php?url=${encodeURIComponent(cleanUrl)}&lang=en`;
-    const res = await fetch(apiUrl, {
+    const embedHeaders = {
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Sec-Fetch-Dest': 'document',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'none',
+      'User-Agent': BROWSER_USER_AGENT,
+    };
+    const embedUrl = `https://www.instagram.com/p/${shortcode}/embed/captioned/`;
+    const res = await fetch(embedUrl, { headers: embedHeaders, signal: AbortSignal.timeout(12_000) });
+    if (res.ok) {
+      const html = await res.text();
+      embedHtmlCache = html;
+      const initMatch = html.match(/"init",\[\],\[(.*?)\]\],/);
+      if (initMatch?.[1]) {
+        try {
+          const initObj = JSON.parse(initMatch[1]);
+          const ctx = initObj?.contextJSON ? JSON.parse(initObj.contextJSON) : null;
+          const sm = ctx?.gql_data?.shortcode_media || ctx?.context?.media;
+          if (sm) {
+            const ownerUser = String(sm.owner?.username || '').trim();
+            const capText = String(
+              sm.edge_media_to_caption?.edges?.[0]?.node?.text ||
+              ctx?.context?.caption ||
+              ''
+            ).trim();
+            if (ownerUser) fallbackUploader = ownerUser;
+            if (capText) {
+              fallbackCaption = capText;
+              fallbackTitle = capText.slice(0, 90);
+            } else if (ownerUser) {
+              fallbackTitle = `@${ownerUser}`;
+            }
+            if (typeof sm.display_url === 'string' && sm.display_url.startsWith('http')) {
+              fallbackThumb = sm.display_url;
+            }
+
+            const streams: DirectMediaStream[] = [];
+            const edges = sm.edge_sidecar_to_children?.edges;
+            if (Array.isArray(edges) && edges.length > 0) {
+              edges.forEach((edge: any, idx: number) => {
+                const node = edge?.node;
+                if (!node) return;
+                if (node.is_video && typeof node.video_url === 'string' && node.video_url.startsWith('http')) {
+                  streams.push({
+                    url: validatePublicHttpUrl(node.video_url),
+                    type: 'video',
+                    ext: 'mp4',
+                    mimeType: 'video/mp4',
+                    qualityId: idx === 0 ? 'best_720' : `slide_${idx + 1}`,
+                    labelFa: `🎬 اسلاید ${idx + 1} (ویدیو)`,
+                    headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://www.instagram.com/' },
+                  });
+                } else if (typeof node.display_url === 'string' && node.display_url.startsWith('http')) {
+                  streams.push({
+                    url: validatePublicHttpUrl(node.display_url),
+                    type: 'photo',
+                    ext: 'jpg',
+                    mimeType: 'image/jpeg',
+                    qualityId: idx === 0 ? 'photo' : `slide_${idx + 1}`,
+                    labelFa: `🖼 اسلاید ${idx + 1} (تصویر)`,
+                    headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://www.instagram.com/' },
+                  });
+                }
+              });
+            } else if (sm.is_video) {
+              const directVid = sm.video_url || sm.video_versions?.[0]?.url;
+              if (typeof directVid === 'string' && directVid.startsWith('http')) {
+                streams.push({
+                  url: validatePublicHttpUrl(directVid),
+                  type: 'video',
+                  ext: 'mp4',
+                  mimeType: 'video/mp4',
+                  qualityId: 'best_720',
+                  labelFa: '🎬 دانلود ویدیو اینستاگرام (MP4)',
+                  headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://www.instagram.com/' },
+                });
+              }
+              // If is_video is true but video_url was omitted by embed (Clips), fall through to Tier 2/3!
+            } else if (typeof sm.display_url === 'string' && sm.display_url.startsWith('http')) {
+              streams.push({
+                url: validatePublicHttpUrl(sm.display_url),
+                type: 'photo',
+                ext: 'jpg',
+                mimeType: 'image/jpeg',
+                qualityId: 'photo',
+                labelFa: '🖼 دانلود تصویر اینستاگرام',
+                headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://www.instagram.com/' },
+              });
+            }
+
+            if (streams.length > 0) {
+              return {
+                url: cleanUrl,
+                platform: 'instagram',
+                platformNameFa: 'اینستاگرام',
+                platformNameEn: 'Instagram',
+                title: fallbackTitle,
+                caption: fallbackCaption,
+                uploader: fallbackUploader,
+                thumbnail: fallbackThumb,
+                duration: Number(sm.video_duration || 0) || 0,
+                durationFormatted: formatDuration(Number(sm.video_duration || 0) || 0),
+                streams,
+                availableFormats: getStandardQualityOptions('instagram'),
+              };
+            }
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+
+  // Tier 2: SnapSave pure-TS Hunter cipher decoder (works on Reels/Clips when embed omits video_url)
+  try {
+    const targetLink = `https://www.instagram.com/${pathPrefix}/${shortcode}/`;
+    const r = await fetch('https://snapsave.app/action.php?lang=en', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         'User-Agent': BROWSER_USER_AGENT,
-        'Referer': 'https://snapinsta.app/',
+        'Origin': 'https://snapsave.app',
+        'Referer': 'https://snapsave.app/',
       },
+      body: new URLSearchParams({ url: targetLink }).toString(),
       signal: AbortSignal.timeout(12_000),
     });
-    if (res.ok) {
-      const text = await res.text();
-      const matchUrls = text.match(/href=["'](https:\/\/[^"']+\.(mp4|jpg|jpeg)[^"']*)["']/gi);
-      if (matchUrls && matchUrls.length > 0) {
+    if (r.ok) {
+      const rawTxt = await r.text();
+      const decoded = decodeSnapSaveHunterPayload(rawTxt);
+      if (decoded) {
+        const hrefs = Array.from(decoded.matchAll(/href=\\?"(https?:\\?\/\\?\/[^"\\]+)\\?"/gi))
+          .map((m) => decodeHtmlAndJsonUrl(m[1]))
+          .filter((u) => !u.includes('play.google.com') && !u.includes('snapsave.app'));
         const streams: DirectMediaStream[] = [];
         const seenU = new Set<string>();
-        for (const m of matchUrls) {
-          const uMatch = m.match(/href=["']([^"']+)["']/i);
-          if (uMatch?.[1]) {
-            const rawU = decodeHtmlAndJsonUrl(uMatch[1]);
-            if (!seenU.has(rawU) && !rawU.includes('snapinsta') && !rawU.includes('ads')) {
-              seenU.add(rawU);
-              const isVid = /\.mp4(\?|$)/i.test(rawU);
-              streams.push({
-                url: rawU,
-                type: isVid ? 'video' : 'photo',
-                ext: isVid ? 'mp4' : 'jpg',
-                mimeType: isVid ? 'video/mp4' : 'image/jpeg',
-                qualityId: 'best_720',
-                labelFa: isVid ? '🎬 دانلود ویدیو اینستاگرام' : '🖼 دانلود تصویر اینستاگرام',
-                headers: { 'User-Agent': BROWSER_USER_AGENT },
-              });
-            }
-          }
+        for (const u of hrefs) {
+          if (seenU.has(u)) continue;
+          seenU.add(u);
+          const kind = await probeMediaContentType(u, { 'User-Agent': BROWSER_USER_AGENT });
+          if (kind === 'invalid') continue;
+          streams.push({
+            url: validatePublicHttpUrl(u),
+            type: kind,
+            ext: kind === 'video' ? 'mp4' : 'jpg',
+            mimeType: kind === 'video' ? 'video/mp4' : 'image/jpeg',
+            qualityId: kind === 'video' ? 'best_720' : 'photo',
+            labelFa: kind === 'video' ? '🎬 دانلود ویدیو اینستاگرام (MP4)' : '🖼 دانلود تصویر اینستاگرام',
+            headers: { 'User-Agent': BROWSER_USER_AGENT },
+            requiresProxyUpload: true,
+          });
         }
         if (streams.length > 0) {
           return {
@@ -1156,10 +1461,10 @@ export async function resolveInstagramMedia(rawUrl: string): Promise<ResolvedMed
             platform: 'instagram',
             platformNameFa: 'اینستاگرام',
             platformNameEn: 'Instagram',
-            title: 'Instagram Media',
-            caption: '',
-            uploader: 'اینستاگرام',
-            thumbnail: '',
+            title: fallbackTitle,
+            caption: fallbackCaption,
+            uploader: fallbackUploader,
+            thumbnail: fallbackThumb,
             duration: 0,
             durationFormatted: 'نامشخص',
             streams,
@@ -1170,57 +1475,117 @@ export async function resolveInstagramMedia(rawUrl: string): Promise<ResolvedMed
     }
   } catch {}
 
-  // Tier 3: Direct Instagram public embed page fallback
-  try {
-    const embedUrl = `https://www.instagram.com/p/${shortcode}/embed/captioned/`;
-    const res = await fetch(embedUrl, {
-      headers: { 'User-Agent': BROWSER_USER_AGENT, 'Accept-Language': 'en-US,en;q=0.9' },
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (res.ok) {
-      const html = await res.text();
-      const mediaUrls: Array<{ url: string; type: 'video' | 'photo' }> = [];
-      const seen = new Set<string>();
-      const pushEmbed = (rawU: string | undefined, type: 'video' | 'photo') => {
-        if (!rawU) return;
-        const dec = decodeHtmlAndJsonUrl(rawU);
-        if (!/^https?:\/\//i.test(dec)) return;
-        if (dec.includes('static.cdninstagram.com') || dec.includes('/rsrc.php/')) return;
-        if (seen.has(dec)) return;
-        seen.add(dec);
-        mediaUrls.push({ url: dec, type });
-      };
-      for (const m of html.matchAll(/"video_url"\s*:\s*"((?:\\.|[^"\\])+)"/g)) pushEmbed(m[1], 'video');
-      if (mediaUrls.length === 0) {
-        for (const m of html.matchAll(/"display_url"\s*:\s*"((?:\\.|[^"\\])+)"/g)) pushEmbed(m[1], 'photo');
-      }
-      if (mediaUrls.length > 0) {
-        const streams: DirectMediaStream[] = mediaUrls.map((m, idx) => ({
-          url: m.url,
-          type: m.type,
-          ext: m.type === 'video' ? 'mp4' : 'jpg',
-          mimeType: m.type === 'video' ? 'video/mp4' : 'image/jpeg',
-          qualityId: idx === 0 ? 'best_720' : `slide_${idx + 1}`,
-          labelFa: m.type === 'video' ? '🎬 دانلود ویدیو اینستاگرام' : '🖼 دانلود تصویر اینستاگرام',
-          headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://www.instagram.com/' },
-        }));
-        return {
-          url: cleanUrl,
-          platform: 'instagram',
-          platformNameFa: 'اینستاگرام',
-          platformNameEn: 'Instagram',
-          title: 'Instagram Post',
-          caption: '',
-          uploader: 'اینستاگرام',
-          thumbnail: '',
-          duration: 0,
-          durationFormatted: 'نامشخص',
-          streams,
-          availableFormats: getStandardQualityOptions('instagram'),
-        };
-      }
+  // Tier 3: Verified Preview Mirrors (multi-UA + real content-type verification so JPG never poses as MP4)
+  const mirrors = [
+    { origin: 'https://www.uuinstagram.com', url: `https://www.uuinstagram.com/${pathPrefix}/${shortcode}/` },
+    { origin: 'https://www.eeinstagram.com', url: `https://www.eeinstagram.com/${pathPrefix}/${shortcode}/` },
+    { origin: 'https://www.zzinstagram.com', url: `https://www.zzinstagram.com/${pathPrefix}/${shortcode}/` },
+    { origin: 'https://fxig.seria.moe', url: `https://fxig.seria.moe/${pathPrefix}/${shortcode}/` },
+    { origin: 'https://www.kkinstagram.com', url: `https://www.kkinstagram.com/${pathPrefix}/${shortcode}/` },
+  ];
+  const mirrorAgents = [
+    TELEGRAM_PREVIEW_UA,
+    'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)',
+  ];
+
+  for (const mirror of mirrors) {
+    for (const ua of mirrorAgents) {
+      try {
+        const res = await fetch(mirror.url, {
+          headers: {
+            'User-Agent': ua,
+            'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
+          },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!res.ok) continue;
+        const html = await res.text();
+        const parsed = parsePreviewMirrorMetaHtml(html, mirror.origin);
+        const candidates = [...parsed.videos, ...(isReel ? [] : parsed.images)];
+        if (candidates.length === 0) continue;
+
+        const streams: DirectMediaStream[] = [];
+        for (const candUrl of candidates) {
+          const kind = await probeMediaContentType(candUrl, { 'User-Agent': ua });
+          if (kind === 'invalid') continue;
+          if (isReel && kind === 'photo') continue; // Do not deliver cover JPEG as Reel video!
+          streams.push({
+            url: candUrl,
+            type: kind,
+            ext: kind === 'video' ? 'mp4' : 'jpg',
+            mimeType: kind === 'video' ? 'video/mp4' : 'image/jpeg',
+            qualityId: kind === 'video' ? 'best_720' : 'photo',
+            labelFa: kind === 'video' ? '🎬 دانلود ویدیو اینستاگرام (MP4)' : '🖼 دانلود تصویر اینستاگرام',
+            headers: { 'User-Agent': ua },
+            requiresProxyUpload: true,
+          });
+        }
+
+        if (streams.length > 0) {
+          return {
+            url: cleanUrl,
+            platform: 'instagram',
+            platformNameFa: 'اینستاگرام',
+            platformNameEn: 'Instagram',
+            title: fallbackCaption ? fallbackCaption.slice(0, 90) : parsed.title,
+            caption: fallbackCaption || parsed.caption,
+            uploader: fallbackUploader !== 'اینستاگرام' ? fallbackUploader : parsed.uploader,
+            thumbnail: fallbackThumb || parsed.images[0] || '',
+            duration: 0,
+            durationFormatted: 'نامشخص',
+            streams,
+            availableFormats: getStandardQualityOptions('instagram'),
+          };
+        }
+      } catch {}
     }
-  } catch {}
+  }
+
+  // Tier 4: Raw Embed HTML regex fallback + SnapInsta
+  if (embedHtmlCache) {
+    const mediaUrls: Array<{ url: string; type: 'video' | 'photo' }> = [];
+    const seen = new Set<string>();
+    const pushEmbed = (rawU: string | undefined, type: 'video' | 'photo') => {
+      if (!rawU) return;
+      const dec = decodeHtmlAndJsonUrl(rawU);
+      if (!/^https?:\/\//i.test(dec)) return;
+      if (dec.includes('static.cdninstagram.com') || dec.includes('/rsrc.php/')) return;
+      if (seen.has(dec)) return;
+      seen.add(dec);
+      mediaUrls.push({ url: dec, type });
+    };
+    for (const m of embedHtmlCache.matchAll(/"video_url"\s*:\s*"((?:\\.|[^"\\])+)"/g)) pushEmbed(m[1], 'video');
+    for (const m of embedHtmlCache.matchAll(/"video_versions"\s*:\s*\[\s*\{[^}]*"url"\s*:\s*"((?:\\.|[^"\\])+)"/g)) pushEmbed(m[1], 'video');
+    if (mediaUrls.length === 0 && !isReel) {
+      for (const m of embedHtmlCache.matchAll(/"display_url"\s*:\s*"((?:\\.|[^"\\])+)"/g)) pushEmbed(m[1], 'photo');
+    }
+    if (mediaUrls.length > 0) {
+      const streams: DirectMediaStream[] = mediaUrls.map((m, idx) => ({
+        url: m.url,
+        type: m.type,
+        ext: m.type === 'video' ? 'mp4' : 'jpg',
+        mimeType: m.type === 'video' ? 'video/mp4' : 'image/jpeg',
+        qualityId: idx === 0 ? 'best_720' : `slide_${idx + 1}`,
+        labelFa: m.type === 'video' ? '🎬 دانلود ویدیو اینستاگرام' : '🖼 دانلود تصویر اینستاگرام',
+        headers: { 'User-Agent': BROWSER_USER_AGENT, Referer: 'https://www.instagram.com/' },
+      }));
+      return {
+        url: cleanUrl,
+        platform: 'instagram',
+        platformNameFa: 'اینستاگرام',
+        platformNameEn: 'Instagram',
+        title: fallbackTitle,
+        caption: fallbackCaption,
+        uploader: fallbackUploader,
+        thumbnail: fallbackThumb,
+        duration: 0,
+        durationFormatted: 'نامشخص',
+        streams,
+        availableFormats: getStandardQualityOptions('instagram'),
+      };
+    }
+  }
 
   throw new Error('پست یا ریلز اینستاگرام در دسترس عمومی نیست یا خصوصی (Private) است.');
 }
@@ -1567,10 +1932,67 @@ async function getSoundCloudClientId(forceRefresh = false): Promise<string | nul
 }
 
 /**
+ * Pure-HTTP SoundCloud track search returning the best scored non-snipped public permalink URL.
+ */
+export async function searchSoundCloudTrackUrl(
+  query: string,
+  expected?: ExpectedTrackMatch
+): Promise<string | null> {
+  const cleanQ = (query || '').trim();
+  if (cleanQ.length < 2) return null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const clientId = await getSoundCloudClientId(attempt === 1);
+      if (!clientId) return null;
+      const res = await fetch(
+        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanQ)}&client_id=${encodeURIComponent(clientId)}&limit=8`,
+        { headers: { 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(10_000) }
+      );
+      if (res.status === 401 || res.status === 403) continue;
+      if (!res.ok) return null;
+      const data: any = await res.json();
+      const tracks: any[] = Array.isArray(data?.collection) ? data.collection : [];
+      const nonSnipped = tracks.filter(
+        (t) =>
+          typeof t?.permalink_url === 'string' &&
+          t.policy !== 'SNIP' &&
+          t.monetization_model !== 'SUB_HIGH_TIER'
+      );
+      if (nonSnipped.length === 0) return null;
+
+      if (!expected || (!expected.title && !expected.artist && !expected.durationSec)) {
+        const best = nonSnipped.find((t) => Number(t.full_duration || t.duration || 0) >= 60_000) || nonSnipped[0];
+        return best?.permalink_url ? validatePublicHttpUrl(String(best.permalink_url)) : null;
+      }
+
+      let bestUrl: string | null = null;
+      let bestScore = 10; // Require clear relevance so unrelated SoundCloud uploads never slip through
+      for (const t of nonSnipped) {
+        const candDurSec = Math.round(Number(t.full_duration || t.duration || 0) / 1000);
+        const candArtist = String(t.publisher_metadata?.artist || t.user?.username || '');
+        const sc = scoreTrackCandidateMatch(expected, {
+          title: String(t.title || ''),
+          channel: candArtist,
+          durationSec: candDurSec,
+        });
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestUrl = String(t.permalink_url);
+        }
+      }
+      return bestUrl ? validatePublicHttpUrl(bestUrl) : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
  * Pure-HTTP SoundCloud extractor:
  *   1. Follows on.soundcloud.com short redirects cleanly
- *   2. Extracts direct progressive MP3 or HLS fMP4 (M4A) stream via SoundCloud public API v2
- *   3. Falls back to oEmbed + YouTube audio resolver if SoundCloud restricts the track
+ *   2. Extracts direct progressive MP3 or HLS fMP4 (M4A) stream via SoundCloud API v2 OR webpage __sc_hydration
+ *   3. Falls back to scored YouTube audio match if SoundCloud restricts/snips the track
  */
 export async function resolveSoundCloudMedia(rawUrl: string): Promise<ResolvedMediaPackage> {
   let cleanUrl = validatePublicHttpUrl(identifyPlatform(rawUrl).cleanUrl);
@@ -1596,7 +2018,51 @@ export async function resolveSoundCloudMedia(rawUrl: string): Promise<ResolvedMe
   let duration = 0;
   const streams: DirectMediaStream[] = [];
 
-  // Tier 1: Native SoundCloud API v2 (direct from SoundCloud CDN — works for Persian tracks & remixes too!)
+  const extractStreamsFromTrackObj = async (track: any, clientId: string) => {
+    if (track?.title) title = String(track.title);
+    if (track?.publisher_metadata?.artist || track?.user?.username) {
+      uploader = String(track?.publisher_metadata?.artist || track?.user?.username);
+    }
+    if (track?.artwork_url) thumbnail = String(track.artwork_url).replace('-large', '-t500x500');
+    const rawDurMs = Number(track?.full_duration || track?.duration || 0);
+    if (rawDurMs > 0) duration = Math.round(rawDurMs / 1000);
+
+    const transcodings: any[] = Array.isArray(track?.media?.transcodings) ? track.media.transcodings : [];
+    const isSnippedTrack = track?.policy === 'SNIP' || track?.monetization_model === 'SUB_HIGH_TIER';
+    const ordered = rankSoundCloudTranscodings(transcodings, !isSnippedTrack);
+
+    const authSuffix = track?.track_authorization
+      ? `&track_authorization=${encodeURIComponent(String(track.track_authorization))}`
+      : '';
+
+    for (const tc of ordered) {
+      if (!tc?.url) continue;
+      try {
+        const smRes = await fetch(
+          `${tc.url}?client_id=${encodeURIComponent(clientId)}${authSuffix}`,
+          { headers: { 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(10_000) }
+        );
+        if (!smRes.ok) continue;
+        const sm: any = await smRes.json();
+        if (typeof sm?.url === 'string' && sm.url.startsWith('http')) {
+          const isMp4 = String(tc?.format?.mime_type || '').includes('audio/mp4');
+          streams.push({
+            url: validatePublicHttpUrl(sm.url),
+            type: 'audio',
+            ext: isMp4 ? 'm4a' : 'mp3',
+            mimeType: isMp4 ? 'audio/mp4' : 'audio/mpeg',
+            qualityId: 'best_audio',
+            labelFa: '🎵 دانلود فایل صوتی بالاترین کیفیت ساندکلود',
+            headers: { 'User-Agent': BROWSER_USER_AGENT },
+            requiresProxyUpload: true,
+          });
+          break;
+        }
+      } catch {}
+    }
+  };
+
+  // Tier 1A: Native SoundCloud API v2 (exact resolved track)
   for (let attempt = 0; attempt < 2; attempt++) {
     const clientId = await getSoundCloudClientId(attempt > 0);
     if (!clientId) break;
@@ -1607,70 +2073,68 @@ export async function resolveSoundCloudMedia(rawUrl: string): Promise<ResolvedMe
         signal: AbortSignal.timeout(12_000),
       });
       if ((res.status === 401 || res.status === 403) && attempt === 0) {
-        continue; // Refresh client_id and retry once
+        continue;
       }
       if (!res.ok) break;
       const track: any = await res.json();
-      if (track?.title) title = String(track.title);
-      if (track?.user?.username) uploader = String(track.user.username);
-      if (track?.artwork_url) thumbnail = String(track.artwork_url).replace('-large', '-t500x500');
-      if (typeof track?.duration === 'number') duration = Math.round(track.duration / 1000);
-
-      const transcodings: any[] = Array.isArray(track?.media?.transcodings) ? track.media.transcodings : [];
-      const isSnippedTrack = track?.policy === 'SNIP' || track?.monetization_model === 'SUB_HIGH_TIER';
-      const ordered = rankSoundCloudTranscodings(transcodings, !isSnippedTrack);
-
-      const authSuffix = track?.track_authorization
-        ? `&track_authorization=${encodeURIComponent(String(track.track_authorization))}`
-        : '';
-
-      for (const tc of ordered) {
-        if (!tc?.url) continue;
-        try {
-          const smRes = await fetch(
-            `${tc.url}?client_id=${encodeURIComponent(clientId)}${authSuffix}`,
-            { headers: { 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(10_000) }
-          );
-          if (!smRes.ok) continue;
-          const sm: any = await smRes.json();
-          if (typeof sm?.url === 'string' && sm.url.startsWith('http')) {
-            const isMp4 = String(tc?.format?.mime_type || '').includes('audio/mp4');
-            streams.push({
-              url: validatePublicHttpUrl(sm.url),
-              type: 'audio',
-              ext: isMp4 ? 'm4a' : 'mp3',
-              mimeType: isMp4 ? 'audio/mp4' : 'audio/mpeg',
-              qualityId: 'best_audio',
-              labelFa: '🎵 دانلود فایل صوتی بالاترین کیفیت ساندکلود',
-              headers: { 'User-Agent': BROWSER_USER_AGENT },
-              requiresProxyUpload: true,
-            });
-            break;
-          }
-        } catch {}
-      }
+      await extractStreamsFromTrackObj(track, clientId);
       break;
     } catch {
       break;
     }
   }
 
-  // Tier 2: oEmbed + YouTube audio fallback if SoundCloud direct stream wasn't available
+  // Tier 1B: Webpage window.__sc_hydration direct extraction (exact URL track metadata & transcodings)
   if (streams.length === 0) {
     try {
-      const oembed = await fetch(`https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(cleanUrl)}`, {
-        signal: AbortSignal.timeout(10_000),
+      const clientId = await getSoundCloudClientId(true);
+      const pageRes = await fetch(cleanUrl, {
+        headers: { 'User-Agent': BROWSER_USER_AGENT, 'Accept-Language': 'en-US,en;q=0.9' },
+        signal: AbortSignal.timeout(12_000),
       });
-      if (oembed.ok) {
-        const data: any = await oembed.json();
-        if (data.title) title = String(data.title);
-        if (data.author_name) uploader = String(data.author_name);
-        if (data.thumbnail_url) thumbnail = String(data.thumbnail_url);
+      if (pageRes.ok) {
+        const html = await pageRes.text();
+        const hm = html.match(/window\.__sc_hydration\s*=\s*(\[[\s\S]*?\]);<\/script>/);
+        if (hm?.[1]) {
+          const hyd = JSON.parse(hm[1]);
+          const soundObj = Array.isArray(hyd) ? hyd.find((x: any) => x?.hydratable === 'sound')?.data : null;
+          if (soundObj) {
+            if (clientId) {
+              await extractStreamsFromTrackObj(soundObj, clientId);
+            } else {
+              if (soundObj.title) title = String(soundObj.title);
+              if (soundObj.user?.username) uploader = String(soundObj.user.username);
+              const rawDurMs = Number(soundObj.full_duration || soundObj.duration || 0);
+              if (rawDurMs > 0) duration = Math.round(rawDurMs / 1000);
+            }
+          }
+        }
       }
     } catch {}
+  }
+
+  // Tier 2: Scored YouTube fallback (ONLY delivers if candidate truly matches title, uploader & duration!)
+  if (streams.length === 0) {
+    if (title === 'قطعه ساندکلود') {
+      try {
+        const oembed = await fetch(`https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(cleanUrl)}`, {
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (oembed.ok) {
+          const data: any = await oembed.json();
+          if (data.title) title = String(data.title);
+          if (data.author_name) uploader = String(data.author_name);
+          if (data.thumbnail_url) thumbnail = String(data.thumbnail_url);
+        }
+      } catch {}
+    }
 
     if (title !== 'قطعه ساندکلود') {
-      const ytVideoId = await searchYouTubePureHttp(`${title} ${uploader} audio`);
+      const ytVideoId = await searchYouTubePureHttp(`${uploader !== 'SoundCloud' ? uploader + ' ' : ''}${title} audio`, {
+        title,
+        artist: uploader,
+        durationSec: duration,
+      });
       if (ytVideoId) {
         try {
           const ytPkg = await resolveYouTubeMedia(`https://www.youtube.com/watch?v=${ytVideoId}`);

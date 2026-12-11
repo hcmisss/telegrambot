@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Remix AllMedia Downloader Bot — Universal Social Media Downloader</title>
+  <meta name="description" content="Download public videos, MP3 audio, and photo galleries across YouTube, Instagram, TikTok, X, Reddit, Pinterest, Vimeo, Twitch, SoundCloud, and more using open-source engines." />
+  <meta property="og:title" content="Remix AllMedia Downloader Bot" />
+  <meta property="og:description" content="A unified web and Telegram social media downloader powered by yt-dlp, gallery-dl, and FFmpeg." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Vazirmatn:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="#downloader" class="brand" id="brand-link">AllMedia</a>
+      <nav class="topnav" aria-label="Primary Navigation">
+        <a href="#downloader" data-i18n="navDownloader">Downloader</a>
+        <a href="#history" data-i18n="navHistory">History</a>
+        <a href="#platforms" data-i18n="navPlatforms">Platforms</a>
+        <a href="#engines" data-i18n="navEngines">Engines</a>
+      </nav>
+      <div class="topbar-action">
+        <button type="button" id="lang-toggle" class="btn btn-primary btn-sm" aria-label="Switch Language">
+          فارسی
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <section id="downloader" class="hero-section" aria-labelledby="hero-title">
+      <div class="hero-header-row">
+        <div class="hero-copy">
+          <h1 id="hero-title" class="hero-title" data-i18n="heroTitle">Universal Social Media Downloader</h1>
+          <p class="hero-subtitle" data-i18n="heroSubtitle">
+            Inspect any public video, audio track, or image gallery link, pick your exact format and quality, and save files cleanly through the same backend powering your Telegram bot.
+          </p>
+        </div>
+        <div class="workspace-toolbar" aria-label="Workspace Preferences">
+          <div class="segmented" role="group" aria-label="Theme Mode">
+            <button type="button" id="theme-light" class="segmented-btn active" data-i18n="themeLight">Light</button>
+            <button type="button" id="theme-dark" class="segmented-btn" data-i18n="themeDark">Dark</button>
+          </div>
+        </div>
+      </div>
+
+      <form id="analyze-form" class="surface url-panel" novalidate>
+        <div class="url-label-row">
+          <label for="media-url-input" class="field-label" data-i18n="urlLabel">Media or Gallery URL</label>
+          <span id="detected-platform" class="detected-meta" aria-live="polite"></span>
+        </div>
+
+        <div class="url-input-group">
+          <input
+            id="media-url-input"
+            name="url"
+            type="url"
+            inputmode="url"
+            autocomplete="off"
+            spellcheck="false"
+            class="url-input"
+            placeholder="https://www.youtube.com/watch?v=... or Instagram, TikTok, X, Pinterest, Vimeo..."
+            data-i18n-placeholder="urlPlaceholder"
+            required
+          />
+          <button type="button" id="paste-btn" class="btn btn-secondary" data-i18n="pasteBtn">Paste</button>
+          <button type="submit" id="analyze-btn" class="btn btn-primary" data-i18n="analyzeBtn">Analyze</button>
+        </div>
+
+        <div id="form-feedback" class="feedback-bar hidden" role="alert" aria-live="assertive"></div>
+      </form>
+
+      <div id="analyze-skeleton" class="surface result-panel hidden" aria-hidden="true">
+        <div class="skeleton-grid">
+          <div class="skeleton-box skeleton-thumb"></div>
+          <div class="skeleton-lines">
+            <div class="skeleton-box skeleton-line-lg"></div>
+            <div class="skeleton-box skeleton-line-md"></div>
+            <div class="skeleton-box skeleton-line-sm"></div>
+            <div class="skeleton-box skeleton-line-md"></div>
+          </div>
+        </div>
+      </div>
+
+      <section id="result-panel" class="surface result-panel hidden" aria-live="polite" aria-label="Media Analysis Result">
+        <div class="result-grid">
+          <div class="thumb-column">
+            <div class="thumb-frame" id="thumb-frame">
+              <img id="result-thumb" class="result-thumb hidden" alt="" referrerpolicy="no-referrer" />
+              <div id="thumb-fallback" class="thumb-fallback">
+                <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+                  <polygon points="10 9 15 12 10 15 10 9"></polygon>
+                </svg>
+                <span id="thumb-fallback-label" class="thumb-fallback-label">Media Preview</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="details-column">
+            <div id="result-meta-line" class="meta-line"></div>
+            <h2 id="result-title" class="result-title"></h2>
+
+            <div class="control-block">
+              <span class="control-label" data-i18n="formatLabel">Format</span>
+              <div class="segmented" role="tablist" aria-label="Download Format">
+                <button type="button" role="tab" id="tab-video" class="segmented-btn active" aria-selected="true" data-format="video" data-i18n="formatVideo">Video (MP4)</button>
+                <button type="button" role="tab" id="tab-audio" class="segmented-btn" aria-selected="false" data-format="audio" data-i18n="formatAudio">Audio (MP3)</button>
+                <button type="button" role="tab" id="tab-gallery" class="segmented-btn" aria-selected="false" data-format="gallery" data-i18n="formatGallery">Gallery / Album</button>
+              </div>
+            </div>
+
+            <div class="control-block">
+              <label for="quality-select" class="control-label" data-i18n="qualityLabel">Quality</label>
+              <div class="download-action-row">
+                <select id="quality-select" class="quality-select" aria-label="Quality"></select>
+                <button type="button" id="start-download-btn" class="btn btn-primary" data-i18n="downloadBtn">Download</button>
+              </div>
+              <p id="gallery-note" class="helper-note hidden" data-i18n="galleryNote">
+                Gallery mode uses gallery-dl on the server to package supported photo collections into an image or ZIP archive.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="active-job-panel" class="surface job-panel hidden" aria-live="polite" aria-label="Active Download Progress">
+        <div class="job-header">
+          <div class="job-heading">
+            <h3 id="job-title" class="job-title"></h3>
+            <div id="job-meta" class="meta-line"></div>
+          </div>
+          <span id="job-percent" class="mono-num job-percent">0%</span>
+        </div>
+
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="job-progressbar">
+          <div class="progress-fill" id="job-progress-fill"></div>
+        </div>
+
+        <div class="job-footer">
+          <span id="job-status-text" class="job-status-text"></span>
+          <div class="job-actions">
+            <a id="job-save-link" class="btn btn-primary btn-sm hidden" download data-i18n="saveFileBtn">Save File</a>
+            <button type="button" id="job-retry-btn" class="btn btn-secondary btn-sm hidden" data-i18n="retryBtn">Retry</button>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <section id="history" class="section-block" aria-labelledby="history-heading">
+      <div class="section-header">
+        <div>
+          <h2 id="history-heading" class="section-title" data-i18n="historyTitle">Download History</h2>
+          <p class="section-desc" data-i18n="historySubtitle">Recent web and oversized Telegram downloads stored temporarily on this server.</p>
+        </div>
+        <div class="section-actions">
+          <button type="button" id="refresh-history-btn" class="btn btn-secondary btn-sm" data-i18n="refreshBtn">Refresh</button>
+          <button type="button" id="clear-history-btn" class="btn btn-secondary btn-sm" data-i18n="clearHistoryBtn">Clear History</button>
+        </div>
+      </div>
+
+      <div class="surface table-wrapper">
+        <div id="history-empty" class="empty-state">
+          <p class="empty-title" data-i18n="historyEmptyTitle">No downloads yet</p>
+          <p class="empty-desc" data-i18n="historyEmptyDesc">Paste any supported public link above to inspect qualities and start your first download.</p>
+        </div>
+
+        <div id="history-table-scroll" class="table-scroll hidden">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col" data-i18n="colItem">Media</th>
+                <th scope="col" data-i18n="colFormat">Format</th>
+                <th scope="col" class="num-col" data-i18n="colSize">Size</th>
+                <th scope="col" data-i18n="colStatus">Status</th>
+                <th scope="col" class="action-col" data-i18n="colAction">Action</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="platforms" class="section-block" aria-labelledby="platforms-heading">
+      <div class="section-header">
+        <div>
+          <h2 id="platforms-heading" class="section-title" data-i18n="platformsTitle">Supported Platforms</h2>
+          <p class="section-desc" data-i18n="platformsSubtitle">Availability depends on public accessibility and the active open-source extractors on your server. DRM-protected or private content is not bypassed.</p>
+        </div>
+      </div>
+
+      <div class="surface platforms-grid" id="platforms-grid"></div>
+    </section>
+
+    <section id="engines" class="section-block" aria-labelledby="engines-heading">
+      <div class="section-header">
+        <div>
+          <h2 id="engines-heading" class="section-title" data-i18n="enginesTitle">Open-Source Engines & Runtime Status</h2>
+          <p class="section-desc" data-i18n="enginesSubtitle">Shared backend pipeline powering both this web interface and the connected Telegram bot.</p>
+        </div>
+      </div>
+
+      <div class="surface table-wrapper">
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col" data-i18n="colEngine">Engine</th>
+                <th scope="col" data-i18n="colRole">Role</th>
+                <th scope="col" data-i18n="colLicense">License</th>
+                <th scope="col" data-i18n="colEngineStatus">Server Status</th>
+              </tr>
+            </thead>
+            <tbody id="engines-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span class="footer-note" data-i18n="footerNotice">Only download content you have permission to access and save. Powered by open-source tools (yt-dlp, gallery-dl, FFmpeg).</span>
+      <div class="footer-links">
+        <a href="/health" target="_blank" rel="noopener noreferrer" data-i18n="footerHealth">API Health</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

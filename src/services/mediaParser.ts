@@ -3,7 +3,21 @@
  */
 
 export interface MediaPlatformInfo {
-  platform: 'instagram' | 'youtube' | 'tiktok' | 'twitter' | 'facebook' | 'pinterest' | 'reddit' | 'soundcloud' | 'spotify' | 'other';
+  platform:
+    | 'instagram'
+    | 'youtube'
+    | 'tiktok'
+    | 'twitter'
+    | 'facebook'
+    | 'pinterest'
+    | 'reddit'
+    | 'soundcloud'
+    | 'spotify'
+    | 'vimeo'
+    | 'twitch'
+    | 'dailymotion'
+    | 'tumblr'
+    | 'other';
   platformNameFa: string;
   platformNameEn: string;
   icon: string;
@@ -47,12 +61,15 @@ export function extractUrl(text: string): string | null {
 export function identifyPlatform(rawUrl: string): MediaPlatformInfo {
   const url = rawUrl.trim();
   
-  if (/instagram\.com\/(reel|p|tv|stories|share)\//i.test(url) || /instagram\.com/i.test(url)) {
+  if (/instagram\.com/i.test(url)) {
     let clean = url;
-    const instaMatch = url.match(/(?:instagram\.com\/(reel|p|tv|share)\/)([A-Za-z0-9_-]+)/i);
-    if (instaMatch) {
-      const type = instaMatch[1].toLowerCase() === 'p' ? 'p' : 'reel';
-      clean = `https://www.instagram.com/${type}/${instaMatch[2]}/`;
+    if (!/instagram\.com\/share\//i.test(url)) {
+      const instaMatch = url.match(/instagram\.com\/(?:[A-Za-z0-9_.]+\/)?(reels?|p|tv)\/([A-Za-z0-9_-]+)/i);
+      if (instaMatch) {
+        const rawKind = instaMatch[1].toLowerCase();
+        const type = rawKind === 'p' ? 'p' : rawKind === 'tv' ? 'tv' : 'reel';
+        clean = `https://www.instagram.com/${type}/${instaMatch[2]}/`;
+      }
     }
 
     return {
@@ -165,13 +182,61 @@ export function identifyPlatform(rawUrl: string): MediaPlatformInfo {
     };
   }
 
-  if (/reddit\.com\/r\/.*\/comments\//i.test(url) || /v\.redd\.it\//i.test(url)) {
+  if (/reddit\.com\/r\/.*\/comments\//i.test(url) || /v\.redd\.it\//i.test(url) || /redd\.it\//i.test(url)) {
     return {
       platform: 'reddit',
       platformNameFa: 'ردیت',
       platformNameEn: 'Reddit',
       icon: 'MessageSquare',
       color: '#FF4500',
+      isValid: true,
+      cleanUrl: url.split('?')[0],
+    };
+  }
+
+  if (/vimeo\.com\//i.test(url)) {
+    return {
+      platform: 'vimeo',
+      platformNameFa: 'ویمئو',
+      platformNameEn: 'Vimeo',
+      icon: 'Film',
+      color: '#1AB7EA',
+      isValid: true,
+      cleanUrl: url.split('?')[0],
+    };
+  }
+
+  if (/twitch\.tv\/|clips\.twitch\.tv\//i.test(url)) {
+    return {
+      platform: 'twitch',
+      platformNameFa: 'توییچ',
+      platformNameEn: 'Twitch',
+      icon: 'Tv',
+      color: '#9146FF',
+      isValid: true,
+      cleanUrl: url.split('?')[0],
+    };
+  }
+
+  if (/dailymotion\.com\/|dai\.ly\//i.test(url)) {
+    return {
+      platform: 'dailymotion',
+      platformNameFa: 'دیلی‌موشن',
+      platformNameEn: 'Dailymotion',
+      icon: 'Play',
+      color: '#0066DC',
+      isValid: true,
+      cleanUrl: url.split('?')[0],
+    };
+  }
+
+  if (/tumblr\.com\//i.test(url) || /tmblr\.co\//i.test(url)) {
+    return {
+      platform: 'tumblr',
+      platformNameFa: 'تامبلر',
+      platformNameEn: 'Tumblr',
+      icon: 'Image',
+      color: '#36465D',
       isValid: true,
       cleanUrl: url.split('?')[0],
     };
@@ -661,8 +726,10 @@ export function isChannelAdminConfigError(errMessage: string): boolean {
  */
 export function extractInstagramShortcode(url: string): string | null {
   if (!url) return null;
-  const match = url.match(/instagram\.com\/(?:reel|reels|p|tv|share)\/([A-Za-z0-9_-]+)/i);
-  return match ? match[1] : null;
+  const direct = url.match(/instagram\.com\/(?:share\/|(?:[A-Za-z0-9_.]+\/)?)(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+  if (direct?.[1]) return direct[1];
+  const shareOnly = url.match(/instagram\.com\/share\/([A-Za-z0-9_-]+)/i);
+  return shareOnly ? shareOnly[1] : null;
 }
 
 /**

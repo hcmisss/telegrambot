@@ -156,9 +156,40 @@ export function isPythonBackendConfigured(override?: Partial<PythonBackendConfig
   return Boolean(cfg.backendUrl && cfg.backendSecret);
 }
 
+export interface PythonBackendInfoResult {
+  engine: 'yt-dlp' | 'gallery-dl';
+  title: string;
+  uploader: string;
+  thumbnail: string;
+  duration: number;
+  extractor: string;
+  isGallery: boolean;
+  galleryCount: number;
+  formats: Array<{
+    format_id: string;
+    ext: string;
+    height: number | null;
+    width: number | null;
+    vcodec: string;
+    acodec: string;
+    filesize?: number | null;
+    filesize_approx?: number | null;
+    tbr?: number | null;
+    abr?: number | null;
+    format_note?: string;
+  }>;
+}
+
 export async function checkPythonBackendHealth(
   override?: Partial<PythonBackendConfig>
-): Promise<{ ok: boolean; authConfigured?: boolean; ffmpegAvailable?: boolean; version?: string }> {
+): Promise<{
+  ok: boolean;
+  authConfigured?: boolean;
+  ffmpegAvailable?: boolean;
+  version?: string;
+  galleryDlVersion?: string;
+  maxFileSizeMb?: number;
+}> {
   const cfg = resolvePythonBackendConfig(override);
   if (!cfg.backendUrl) return { ok: false };
 
@@ -173,22 +204,76 @@ export async function checkPythonBackendHealth(
       authConfigured: Boolean(json?.auth_configured),
       ffmpegAvailable: Boolean(json?.ffmpeg_available),
       version: typeof json?.yt_dlp_version === 'string' ? json.yt_dlp_version : undefined,
+      galleryDlVersion: typeof json?.gallery_dl_version === 'string' ? json.gallery_dl_version : undefined,
+      maxFileSizeMb: typeof json?.max_file_size_mb === 'number' ? json.max_file_size_mb : undefined,
     };
   } catch {
     return { ok: false };
   }
 }
 
+export async function fetchMediaInfoViaPythonBackend(
+  mediaUrl: string,
+  options?: {
+    timeoutMs?: number;
+    config?: Partial<PythonBackendConfig>;
+  }
+): Promise<PythonBackendInfoResult> {
+  const cfg = resolvePythonBackendConfig(options?.config);
+  if (!cfg.backendUrl || !cfg.backendSecret) {
+    throw new Error('سرور پایتون پیکربندی نشده است (PYTHON_BACKEND_URL / PYTHON_BACKEND_SECRET).');
+  }
+
+  const safeMediaUrl = validatePublicHttpUrl(mediaUrl);
+  const timeoutMs = Math.max(10_000, options?.timeoutMs ?? 35_000);
+
+  const res = await fetch(`${cfg.backendUrl}/info`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${cfg.backendSecret}`,
+    },
+    body: JSON.stringify({ url: safeMediaUrl }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!res.ok) {
+    const errText = (await res.text()).slice(0, 200);
+    throw new Error(`خطای آنالیز در سرور پایتون (HTTP ${res.status}): ${errText}`);
+  }
+
+  const json: any = await res.json();
+  if (!json?.success) {
+    throw new Error('سرور پایتون نتوانست اطلاعات لینک را استخراج کند.');
+  }
+
+  return {
+    engine: json.engine === 'gallery-dl' ? 'gallery-dl' : 'yt-dlp',
+    title: String(json.title || 'Downloaded Media').slice(0, 200),
+    uploader: String(json.uploader || 'Unknown').slice(0, 120),
+    thumbnail: typeof json.thumbnail === 'string' && /^https?:\/\//i.test(json.thumbnail) ? json.thumbnail : '',
+    duration: Number(json.duration || 0) || 0,
+    extractor: String(json.extractor || ''),
+    isGallery: Boolean(json.is_gallery),
+    galleryCount: Number(json.gallery_count || 0) || 0,
+    formats: Array.isArray(json.formats) ? json.formats : [],
+  };
+}
+
 export async function downloadViaPythonBackend(
   mediaUrl: string,
   options?: {
     quality?: string;
+    engine?: 'auto' | 'yt-dlp' | 'gallery-dl';
     searchQuery?: string;
+    expectedTitle?: string;
+    expectedArtist?: string;
+    expectedDurationSec?: number;
     maxBytes?: number;
     timeoutMs?: number;
     config?: Partial<PythonBackendConfig>;
   }
-): Promise<PythonBackendDownloadResult> {
+): Promise<PythonBackendDownloadResult & { engine?: string }> {
   const cfg = resolvePythonBackendConfig(options?.config);
   if (!cfg.backendUrl || !cfg.backendSecret) {
     throw new Error('سرور پایتون پیکربندی نشده است (PYTHON_BACKEND_URL / PYTHON_BACKEND_SECRET).');
@@ -197,9 +282,9 @@ export async function downloadViaPythonBackend(
   const cleanSearchQuery = (options?.searchQuery || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 140);
   // Strictly validate the untrusted user media URL unless using an explicit sanitized ytsearch query
   const safeMediaUrl = cleanSearchQuery ? '' : validatePublicHttpUrl(mediaUrl);
-  const maxBytes = Math.min(49 * 1024 * 1024, Math.max(5 * 1024 * 1024, options?.maxBytes ?? 48 * 1024 * 1024));
+  const maxBytes = Math.min(250 * 1024 * 1024, Math.max(5 * 1024 * 1024, options?.maxBytes ?? 48 * 1024 * 1024));
   const maxSizeMb = Math.floor(maxBytes / (1024 * 1024));
-  const timeoutMs = Math.max(15_000, options?.timeoutMs ?? 110_000);
+  const timeoutMs = Math.max(15_000, options?.timeoutMs ?? 150_000);
 
   const authHeaders = {
     Authorization: `Bearer ${cfg.backendSecret}`,
@@ -214,7 +299,14 @@ export async function downloadViaPythonBackend(
     body: JSON.stringify({
       url: safeMediaUrl,
       search_query: cleanSearchQuery || undefined,
+      expected_title: options?.expectedTitle?.slice(0, 140) || undefined,
+      expected_artist: options?.expectedArtist?.slice(0, 120) || undefined,
+      expected_duration_sec:
+        typeof options?.expectedDurationSec === 'number' && options.expectedDurationSec > 0
+          ? Math.round(options.expectedDurationSec)
+          : undefined,
       quality: options?.quality || 'best',
+      engine: options?.engine || 'auto',
       max_size_mb: maxSizeMb,
     }),
     signal: AbortSignal.timeout(timeoutMs),
@@ -239,7 +331,7 @@ export async function downloadViaPythonBackend(
 
   const fileRes = await fetch(resolvedFileUrl.toString(), {
     headers: authHeaders,
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(90_000),
   });
   if (!fileRes.ok) {
     throw new Error(`خطا در دریافت فایل از سرور اوبونتو (HTTP ${fileRes.status}).`);
@@ -247,7 +339,7 @@ export async function downloadViaPythonBackend(
 
   const contentLength = Number(fileRes.headers.get('content-length') || '0') || 0;
   if (contentLength > maxBytes) {
-    throw new Error(`حجم فایل (${formatFileSize(contentLength)}) بیش از سقف تلگرام است.`);
+    throw new Error(`حجم فایل (${formatFileSize(contentLength)}) بیش از سقف مجاز است.`);
   }
 
   const bytes = new Uint8Array(await fileRes.arrayBuffer());
@@ -255,7 +347,7 @@ export async function downloadViaPythonBackend(
     throw new Error('فایل دریافتی از سرور خالی بود.');
   }
   if (bytes.byteLength > maxBytes) {
-    throw new Error(`حجم فایل (${formatFileSize(bytes.byteLength)}) بیش از سقف تلگرام است.`);
+    throw new Error(`حجم فایل (${formatFileSize(bytes.byteLength)}) بیش از سقف مجاز است.`);
   }
 
   const ext = String(json.ext || String(json.filename || '').split('.').pop() || 'mp4')
@@ -266,10 +358,14 @@ export async function downloadViaPythonBackend(
       ? 'audio/mpeg'
       : ext === 'm4a'
       ? 'audio/mp4'
+      : ext === 'zip'
+      ? 'application/zip'
       : ext === 'jpg' || ext === 'jpeg'
       ? 'image/jpeg'
       : ext === 'png'
       ? 'image/png'
+      : ext === 'webp'
+      ? 'image/webp'
       : 'video/mp4';
 
   const title = String(json.title || 'Downloaded Media').slice(0, 140);
@@ -290,5 +386,6 @@ export async function downloadViaPythonBackend(
     title,
     uploader,
     duration: Number(json.duration || 0) || 0,
+    engine: typeof json.engine === 'string' ? json.engine : 'yt-dlp',
   };
 }
